@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ProofDone — 让 AI 的完成经得起检查</title>
+<meta name="description" content="ProofDone 盯住本地 AI 交付结果：页面能不能打开，功能能不能跑，改动有没有把别的地方弄坏。" />
+<script defer src="https://cdn.jsdelivr.net/npm/gsap@3/dist/gsap.min.js"></script>
+<style>
+  :root {
+    --obsidian: #000000;
+    --black-hover: #1A1A1A;
+    --paper: #FFFFFF;
+    --ash: #F1F1F1;
+    --graphite: #6E6E6E;
+    --slate: #767881;
+    --hairline: rgba(0,0,0,0.12);
+    --brand: #10A37F;
+    --brand-hover: #0A7A5E;
+    --brand-soft: #E8F5F0;
+    --success: #10A37F;
+    --warning: #F5A623;
+    --danger: #EF4146;
+    --radius-sm: 6px;
+    --radius-md: 16px;
+    --radius-lg: 24px;
+    --radius-pill: 9999px;
+    --elev-hover: rgba(0,0,0,0.04) 0 3px 6px 0, rgba(0,0,0,0.04) 0 4px 80px 8px;
+    --ease-standard: cubic-bezier(0.16, 1, 0.3, 1);
+    --sans: "OpenAI Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+    --serif: "Signifier", Georgia, "Times New Roman", serif;
+    --mono: "SF Mono", Consolas, "Liberation Mono", monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--obsidian);
+    font-family: var(--sans);
+    font-size: 17px;
+    font-weight: 400;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  a { color: inherit; text-decoration: none; }
+  button, input { font: inherit; }
+
+  .page { min-height: 100vh; background: var(--paper); }
+  .shell { width: min(1160px, calc(100% - 48px)); margin: 0 auto; }
+
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: var(--paper);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .nav-inner {
+    height: 72px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .brand-mark {
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--obsidian);
+    border-radius: var(--radius-sm);
+    display: grid;
+    place-items: center;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .nav-links { display: flex; align-items: center; gap: 24px; color: var(--graphite); font-size: 14px; font-weight: 500; letter-spacing: 0.01em; }
+  .nav-links a { transition: color 200ms ease-out; }
+  .nav-links a:hover { color: var(--obsidian); }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-pill);
+    border: 1px solid transparent;
+    padding: 12px 24px;
+    min-height: 48px;
+    font-size: 17px;
+    font-weight: 500;
+    line-height: 1.4;
+    transition: background-color 200ms ease-out, border-color 200ms ease-out, color 200ms ease-out, transform 200ms var(--ease-standard), opacity 250ms ease-out;
+  }
+  .btn-primary { background: var(--obsidian); color: var(--paper); }
+  .btn-primary:hover { background: var(--black-hover); transform: translateY(-1px); }
+  .btn-secondary { background: var(--paper); color: var(--obsidian); border-color: var(--hairline); }
+  .btn-secondary:hover { background: var(--ash); transform: translateY(-1px); }
+  .hero { padding: 136px 0 96px; }
+  .hero-grid { display: grid; grid-template-columns: minmax(0, 0.84fr) minmax(480px, 1.16fr); gap: 96px; align-items: center; }
+  .eyebrow {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: var(--radius-pill);
+    background: var(--brand-soft);
+    color: var(--brand);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.51;
+    letter-spacing: 0.01em;
+    margin-bottom: 24px;
+  }
+  .hero h1 {
+    margin: 0;
+    max-width: 560px;
+    font-family: var(--serif);
+    font-size: clamp(44px, 5vw, 48px);
+    font-weight: 600;
+    line-height: 1.16;
+    letter-spacing: -0.03em;
+  }
+  .hero .lead {
+    margin: 24px 0 0;
+    max-width: 520px;
+    color: var(--graphite);
+    font-size: 17px;
+    font-weight: 400;
+    line-height: 1.65;
+  }
+  .hero-note { margin: 16px 0 0; max-width: 500px; color: var(--slate); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+  .hero-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 40px; }
+  .proof-row { display: flex; flex-wrap: wrap; gap: 16px 24px; margin-top: 48px; padding-top: 20px; border-top: 1px solid var(--hairline); color: var(--slate); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+  .proof-row span { display: inline-flex; align-items: center; gap: 8px; }
+  .proof-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--slate); display: inline-block; }
+  .signal-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 16px; }
+  .signal-card { border: 1px solid var(--hairline); border-radius: var(--radius-sm); padding: 12px; background: var(--paper); }
+  .signal-card b { display: block; font-family: var(--mono); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; margin-bottom: 4px; }
+  .signal-card span { display: block; color: var(--graphite); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+  .signal-card.is-active { background: var(--brand-soft); border-color: var(--hairline); }
+  .signal-card.is-active b, .signal-card.is-active span { color: var(--brand); }
+
+  .app-window {
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--paper);
+    overflow: hidden;
+    box-shadow: none;
+    outline: 16px solid var(--ash);
+    outline-offset: 0;
+  }
+  .window-bar {
+    height: 52px;
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 20px;
+    background: var(--paper);
+  }
+  .window-title { font-size: 13px; font-weight: 500; line-height: 1.51; color: var(--slate); letter-spacing: 0.01em; }
+  .window-status { color: var(--brand); background: var(--brand-soft); border-radius: var(--radius-pill); padding: 4px 10px; font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+  .window-body { display: grid; grid-template-columns: 1.08fr 0.92fr; min-height: 520px; }
+  .terminal-panel, .review-panel { padding: 28px; }
+  .terminal-panel { border-right: 1px solid var(--hairline); background: var(--paper); }
+  .review-panel { background: var(--ash); border-left: 1px solid var(--hairline); }
+  .panel-label { margin: 0 0 16px; color: var(--slate); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+  .terminal-card {
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    padding: 24px;
+    min-height: 388px;
+    background: var(--paper);
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.7;
+  }
+  .terminal-line { margin: 0 0 8px; color: var(--obsidian); }
+  .terminal-muted { color: var(--slate); }
+  .terminal-accent { color: var(--obsidian); }
+  .cursor { display: inline-block; width: 7px; height: 15px; background: var(--obsidian); vertical-align: -2px; opacity: 0.8; animation: blink 1.2s steps(2, start) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .status-strip { display: grid; gap: 8px; margin-bottom: 12px; }
+  .progress-box { border: 1px solid var(--hairline); border-radius: var(--radius-sm); background: var(--paper); padding: 16px; }
+  .progress-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--slate); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; margin-bottom: 10px; }
+  .progress-track { height: 4px; background: var(--ash); border-radius: var(--radius-pill); overflow: hidden; }
+  .progress-fill { display: block; width: 68%; height: 100%; background: var(--brand); border-radius: var(--radius-pill); }
+  .gate-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .gate-pill { border: 1px solid var(--hairline); border-radius: var(--radius-pill); background: var(--paper); padding: 8px 10px; color: var(--graphite); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; text-align: center; }
+  .gate-pill.ready { color: var(--brand); background: var(--brand-soft); }
+  .gate-pill.blocked { color: var(--obsidian); border-color: var(--obsidian); }
+  .review-stack { display: grid; gap: 8px; }
+  .decision-line { margin: 12px 0; padding: 14px 16px; border: 1px solid var(--hairline); border-radius: var(--radius-sm); background: var(--paper); color: var(--graphite); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+  .decision-line b { color: var(--obsidian); font-weight: 500; }
+  .review-card {
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    background: var(--paper);
+    padding: 12px;
+    transition: transform 200ms var(--ease-standard), box-shadow 200ms var(--ease-standard), background-color 200ms ease-out;
+  }
+  .review-card:hover { transform: translateY(-4px); box-shadow: var(--elev-hover); }
+  .review-card strong { display: block; margin-bottom: 4px; font-size: 14px; font-weight: 500; line-height: 1.4; letter-spacing: 0.01em; }
+  .review-card p { margin: 0; color: var(--graphite); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+
+  section { padding: 96px 0; }
+  .section-head { max-width: 760px; margin-bottom: 48px; }
+  .section-head.tight { margin-bottom: 0; }
+  .section-kicker { margin: 0 0 12px; color: var(--slate); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+  h2 { margin: 0; font-size: 28px; font-weight: 600; line-height: 1.21; letter-spacing: -0.01em; }
+  .section-head p { margin: 16px 0 0; color: var(--graphite); }
+
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+  .card {
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    background: var(--paper);
+    padding: 24px;
+    box-shadow: none;
+    transition: transform 200ms var(--ease-standard), box-shadow 200ms var(--ease-standard), background-color 200ms ease-out;
+  }
+  .card:hover { transform: translateY(-4px); box-shadow: var(--elev-hover); }
+  .card .num { color: var(--slate); font-family: var(--mono); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; margin-bottom: 32px; }
+  h3 { margin: 0; font-size: 22px; font-weight: 500; line-height: 1.26; letter-spacing: -0.01em; }
+  .card p { margin: 12px 0 0; color: var(--graphite); }
+
+  .split { display: grid; grid-template-columns: 0.88fr 1.12fr; gap: 48px; align-items: start; }
+  .flow-list { display: grid; gap: 12px; }
+  .flow-item {
+    display: grid;
+    grid-template-columns: 44px 1fr;
+    gap: 16px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    padding: 20px;
+    background: var(--paper);
+    transition: transform 200ms var(--ease-standard), box-shadow 200ms var(--ease-standard), background-color 200ms ease-out;
+  }
+  .flow-item:hover { transform: translateY(-4px); box-shadow: var(--elev-hover); }
+  .flow-step { width: 44px; height: 44px; border-radius: var(--radius-pill); border: 1px solid var(--hairline); display: grid; place-items: center; font-family: var(--mono); font-size: 13px; font-weight: 500; color: var(--slate); }
+  .flow-item p { margin: 8px 0 0; color: var(--graphite); }
+
+  .commercial {
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-lg);
+    padding: 48px;
+    background: var(--paper);
+  }
+  .commercial-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; margin-top: 32px; }
+  .metric { border: 1px solid var(--hairline); border-radius: var(--radius-sm); padding: 20px; }
+  .metric b { display: block; font-size: 28px; font-weight: 600; line-height: 1.21; letter-spacing: -0.01em; }
+  .metric span { display: block; margin-top: 8px; color: var(--graphite); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+
+  .cta-band {
+    margin: 32px 0 96px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-lg);
+    padding: 64px;
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 32px;
+    align-items: center;
+    background: var(--obsidian);
+    color: var(--paper);
+  }
+  .cta-band h2 { color: var(--paper); }
+  .cta-band p { margin: 16px 0 0; max-width: 640px; color: var(--ash); }
+  .cta-band .btn { background: var(--paper); color: var(--obsidian); border-color: var(--paper); }
+  .cta-band .btn:hover { background: var(--ash); }
+
+  .footer { border-top: 1px solid var(--hairline); padding: 32px 0 48px; color: var(--slate); font-size: 13px; font-weight: 500; line-height: 1.51; letter-spacing: 0.01em; }
+  .footer-inner { display: flex; justify-content: space-between; gap: 24px; }
+
+  @media (max-width: 960px) {
+    .hero-grid, .split, .cta-band { grid-template-columns: 1fr; }
+    .hero { padding-top: 64px; }
+    .cards, .commercial-grid, .signal-grid { grid-template-columns: 1fr; }
+    .window-body { grid-template-columns: 1fr; }
+    .terminal-panel { border-right: 0; border-bottom: 1px solid var(--hairline); }
+    .review-panel { border-left: 0; }
+    .nav-links { display: none; }
+  }
+  @media (max-width: 640px) {
+    .shell { width: min(100% - 32px, 1120px); }
+    section { padding: 64px 0; }
+    .hero { padding: 64px 0 40px; }
+    .hero-actions, .proof-row { flex-direction: column; align-items: stretch; }
+    .btn { width: 100%; }
+    .commercial, .cta-band { padding: 32px; border-radius: var(--radius-md); }
+    .terminal-panel, .review-panel { padding: 12px; }
+    .terminal-card { min-height: 240px; }
+    .gate-row { grid-template-columns: 1fr; }
+    .footer-inner { flex-direction: column; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="nav">
+    <div class="shell nav-inner">
+      <a class="brand" href="#top" aria-label="ProofDone 首页">
+        <span class="brand-mark">pd</span>
+        <span>ProofDone</span>
+      </a>
+      <nav class="nav-links" aria-label="页面导航">
+        <a href="#showcase">应用展示</a>
+        <a href="#value">核心价值</a>
+        <a href="#workflow">工作方式</a>
+        <a href="#start">开始试用</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="shell hero-grid">
+        <div>
+          <div class="eyebrow">本地 AI 结果检查 · 基于 Goal Mode Pi</div>
+          <h1>别让 AI 假装做完。</h1>
+          <p class="lead">ProofDone 盯住你真正要的结果：页面要能打开，功能要能跑，改动不能把别的地方弄坏。做偏了就提醒，证据不够就让 AI 重来。</p>
+          <p class="hero-note">不接管终端，不保证一切成功。只帮你把“看起来完成”挡在真正可用之前。</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="/">打开 ProofDone</a>
+            <a class="btn btn-secondary" href="#showcase">看应用窗口</a>
+          </div>
+          <div class="proof-row" aria-label="产品特性">
+            <span><i class="proof-dot"></i>少返工</span>
+            <span><i class="proof-dot"></i>偏了会提醒</span>
+            <span><i class="proof-dot"></i>结果能检查</span>
+          </div>
+          <div class="signal-grid" aria-label="结果检查指标">
+            <div class="signal-card is-active"><b>Goal</b><span>结果已经说清</span></div>
+            <div class="signal-card"><b>Check</b><span>入口还要验证</span></div>
+            <div class="signal-card"><b>Status</b><span>还不能算做好</span></div>
+          </div>
+        </div>
+
+        <div id="showcase" class="app-window" aria-label="ProofDone 应用展示窗口">
+          <div class="window-bar">
+            <div class="window-title">ProofDone / local pi session</div>
+            <div class="window-status">检查中</div>
+          </div>
+          <div class="window-body">
+            <div class="terminal-panel">
+              <p class="panel-label">本地 pi · 照常工作</p>
+              <div class="terminal-card" aria-label="终端示例">
+                <p class="terminal-line terminal-muted">$ pi</p>
+                <p class="terminal-line">想要的结果：首屏能发布，入口能打开。</p>
+                <p class="terminal-line terminal-muted">正在处理：痛点文案 / 应用窗口 / 本地入口。</p>
+                <p class="terminal-line terminal-accent">✓ 已做：首屏和应用展示</p>
+                <p class="terminal-line terminal-muted">× 还缺：入口是否能打开</p>
+                <p class="terminal-line terminal-accent">→ 提醒：先把入口检查补上</p>
+                <p class="terminal-line">等待 ProofDone 确认结果 <span class="cursor"></span></p>
+              </div>
+            </div>
+            <div class="review-panel">
+              <p class="panel-label">ProofDone · 只读监督</p>
+              <div class="status-strip" aria-label="监督状态示例">
+                <div class="progress-box">
+                  <div class="progress-top"><span>结果检查</span><span class="progress-value">68%</span></div>
+                  <div class="progress-track"><i class="progress-fill"></i></div>
+                </div>
+                <div class="gate-row">
+                  <div class="gate-pill ready">结果已说清</div>
+                  <div class="gate-pill">入口待验证</div>
+                  <div class="gate-pill ready">偏差已提醒</div>
+                  <div class="gate-pill blocked">还不能算做好</div>
+                </div>
+              </div>
+              <div class="decision-line"><b>当前状态</b>：还不能交付。缺少入口 200 的检查结果。</div>
+              <div class="review-stack">
+                <div class="review-card">
+                  <strong>结果说清</strong>
+                  <p>先说清你要看到什么，AI 不能自己换标准。</p>
+                </div>
+                <div class="review-card">
+                  <strong>证据缺口</strong>
+                  <p>入口没验证，不能把口头完成当交付。</p>
+                </div>
+                <div class="review-card">
+                  <strong>纠偏送达</strong>
+                  <p>方向偏了就拉回，但不替你操作终端。</p>
+                </div>
+                <div class="review-card">
+                  <strong>继续处理</strong>
+                  <p>证据不够，就让 AI 继续补，而不是交给你返工。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="value">
+      <div class="shell">
+        <div class="section-head">
+          <p class="section-kicker">少返工</p>
+          <h2>别等交付后才发现问题。</h2>
+          <p>入口打不开、需求被改歪、检查没跑，别等你接手时才发现。ProofDone 会先提醒，不把“完成了”直接丢给你。</p>
+        </div>
+        <div class="cards">
+          <article class="card">
+            <div class="num">01</div>
+            <h3>先说清什么叫做好</h3>
+            <p>页面能打开，测试要跑过，改动不能越界。先把这些说清楚，AI 就不容易把缺口包装成完成。</p>
+          </article>
+          <article class="card">
+            <div class="num">02</div>
+            <h3>偏了就换路</h3>
+            <p>命令报错、测试失败、页面没起来，都要留下原因和学到什么。下一步必须换路径继续推进，不能换个说法绕回原地。</p>
+          </article>
+          <article class="card">
+            <div class="num">03</div>
+            <h3>结果没证据，就继续改</h3>
+            <p>改了什么、测了什么、还缺哪条证据，要一条条补齐。缺一条，就不能算做好；回答再像完成也不算。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="workflow">
+      <div class="shell split">
+        <div class="section-head">
+          <p class="section-kicker">怎么一起工作</p>
+          <h2>你说清结果，AI 去做，ProofDone 在旁边盯住有没有真的好。</h2>
+          <p>它不接管你的电脑，也不替你决定方向。它只看结果和证据：做偏了就提醒，证据不够就让 AI 重来。</p>
+        </div>
+        <div class="flow-list">
+          <div class="flow-item">
+            <div class="flow-step">1</div>
+            <div>
+              <h3>先说清你要的结果</h3>
+              <p>别只说“做好页面 / 修好功能”。说清最后要看到什么、哪里不能改坏、哪些检查必须通过。</p>
+            </div>
+          </div>
+          <div class="flow-item">
+            <div class="flow-step">2</div>
+            <div>
+              <h3>AI 照常去做</h3>
+              <p>你还是在熟悉的 pi 里让它改页面、修功能、整理材料。ProofDone 不打断，只看它有没有朝你要的结果走。</p>
+            </div>
+          </div>
+          <div class="flow-item">
+            <div class="flow-step">3</div>
+            <div>
+              <h3>不好就拉回来</h3>
+              <p>它会看改了哪里、检查有没有跑过、结果和你说的是否一致。证据不够，就让 AI 换路重做，而不是把“完成了”丢给你。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="shell commercial">
+        <div class="section-head tight">
+          <p class="section-kicker">适用场景 / 购买判断</p>
+          <h2>适合已经被 AI 返工折磨过的人。</h2>
+          <p>如果你已经在用 Cursor、Claude、Codex 或 pi 写代码，但经常要自己回头查改了哪里、补测试、确认入口能不能打开，ProofDone 的价值就很明确：它不是万能项目管理，而是本地 AI 旁边的结果检查。</p>
+        </div>
+        <div class="commercial-grid">
+          <div class="metric"><b>1</b><span>一个本地工作台：真实 pi 终端继续工作，ProofDone 在旁边看结果是否可用。</span></div>
+          <div class="metric"><b>3</b><span>三类返工风险：改动越界、测试缺失、完成状态没有证据。</span></div>
+          <div class="metric"><b>0</b><span>不靠截图驱动，不劫持终端，不承诺替你接管任何目标。</span></div>
+        </div>
+      </div>
+    </section>
+
+    <div id="start" class="shell cta-band">
+      <div>
+        <h2>拿一个正在返工的真实项目试一轮。</h2>
+        <p>给 AI 一个说得清的结果，让它照常推进；ProofDone 在旁边看结果是否可用。偏了就拉回，证据缺了就补，真的做不到就把卡点说清楚。</p>
+      </div>
+      <a class="btn" href="/">打开 ProofDone</a>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="shell footer-inner">
+      <span>ProofDone · powered by Goal Mode Pi</span>
+      <span>Codex design system · black, white, one CTA color.</span>
+    </div>
+  </footer>
+</div>
+<script>
+  window.addEventListener('DOMContentLoaded', () => {
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion || !window.gsap) return;
+
+    const tl = gsap.timeline({ defaults: { duration: 0.5, ease: 'power3.out' } });
+    tl.from('.eyebrow', { y: 10, opacity: 0 })
+      .from('.hero h1', { y: 14, opacity: 0 }, '-=0.34')
+      .from('.hero .lead, .hero-note', { y: 10, opacity: 0, stagger: 0.08 }, '-=0.28')
+      .from('.hero-actions .btn', { y: 8, opacity: 0, stagger: 0.06 }, '-=0.22')
+      .from('.proof-row span, .signal-card', { y: 8, opacity: 0, stagger: 0.04 }, '-=0.18')
+      .from('.app-window', { y: 18, opacity: 0, scale: 0.99 }, '-=0.32')
+      .from('.terminal-line', { y: 6, opacity: 0, stagger: 0.07, duration: 0.34 }, '-=0.16')
+      .from('.progress-box, .gate-pill, .decision-line, .review-card', { y: 8, opacity: 0, stagger: 0.05, duration: 0.34 }, '-=0.24');
+
+    const state = gsap.timeline({ delay: 0.78, defaults: { ease: 'power2.out' } });
+    state.fromTo('.progress-fill', { width: '0%' }, { width: '68%', duration: 0.82 })
+      .fromTo('.progress-value', { textContent: 0 }, {
+        textContent: 68,
+        duration: 0.82,
+        snap: { textContent: 1 },
+        onUpdate() { this.targets()[0].textContent = `${this.targets()[0].textContent}%`; }
+      }, '<')
+      .to('.window-status', { textContent: '还不能算做好', duration: 0.01 }, '>-0.05')
+      .fromTo('.gate-pill.blocked, .decision-line', { opacity: 0.72 }, { opacity: 1, duration: 0.24 }, '<');
+  });
+</script>
+</body>
+</html>

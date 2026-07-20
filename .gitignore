@@ -1,0 +1,16 @@
+# Local dependencies and generated application bundles
+node_modules/
+dist/
+dist-*/
+
+# Runtime state and local editor settings
+.goal-mode-pi/
+.claude/
+
+# Operating-system files
+.DS_Store
+
+# Local secrets
+.env
+.env.*
+!.env.example
