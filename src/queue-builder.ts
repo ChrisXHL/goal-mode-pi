@@ -1,4 +1,5 @@
 import { QueueStore } from "./queue-store.ts";
+import { MAX_AGENT_RETRIES } from "./retry-policy.ts";
 import type { TaskContract } from "./task-contract.ts";
 import type { QueueContractSpec, QueueItemInput, QueueReviewPolicy } from "./queue-types.ts";
 
@@ -36,6 +37,10 @@ export function queueContractFromTask(task: TaskContract, spec: AgentQueueSpec):
 	const deterministicChecks = [{ id: "no-unresolved", type: "require-no-unresolved" }];
 	if (spec.requireEvidence) deterministicChecks.push({ id: "evidence", type: "require-evidence" });
 	if (spec.requireReadAfterWrite) deterministicChecks.push({ id: "read-after-write", type: "require-read-after-write" });
+	const requestedRetries = Number(spec.maxTransientRetries ?? MAX_AGENT_RETRIES);
+	const maxTransientRetries = Number.isFinite(requestedRetries)
+		? Math.max(0, Math.min(MAX_AGENT_RETRIES, Math.floor(requestedRetries)))
+		: MAX_AGENT_RETRIES;
 	return {
 		primaryGoal,
 		requirements: [
@@ -50,7 +55,7 @@ export function queueContractFromTask(task: TaskContract, spec: AgentQueueSpec):
 		deterministicChecks,
 		semanticReviewPolicy: spec.reviewPolicy ?? "when_needed",
 		maxSemanticRedos: Math.max(0, Math.floor(spec.maxSemanticRedos ?? 1)),
-		maxTransientRetries: Math.max(0, Math.floor(spec.maxTransientRetries ?? 4)),
+		maxTransientRetries,
 		itemTimeoutMs: Math.max(0, Math.floor(spec.itemTimeoutMs ?? 0)),
 	};
 }

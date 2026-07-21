@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { AgentSessionEvent, RpcCommand, RpcResponse } from "@earendil-works/pi-coding-agent";
 import { envWithLocalPath, findPi } from "./local-env.ts";
 import { createRpcProcess } from "./rpc-process.ts";
@@ -68,11 +68,15 @@ export class QueueWorker extends EventEmitter {
 		const sessionDir = join(queueDir(cwd, contract.queueId), "items", item.id, "attempts", attemptId, "session");
 		mkdirSync(sessionDir, { recursive: true });
 		const thinkingExt = join(dirname(fileURLToPath(import.meta.url)), "thinking-chain-extension.ts");
+		const retryPreload = join(dirname(fileURLToPath(import.meta.url)), "pi-retry-preload.mjs");
 		const args = ["--session-dir", sessionDir, "--offline", "--append-system-prompt", systemPrompt, "--extension", thinkingExt];
 		if (provider) args.push("--provider", provider);
 		const factory = this.options.processFactory ?? ((options) => createRpcProcess(options));
 		this.ev({ kind: "status", status: "starting" });
-		this.rpc = factory({ cwd, piBin: findPi(), args, env: { ...envWithLocalPath(), GOAL_MODE_QUEUE_WORKER: "1" } });
+		const childEnv: NodeJS.ProcessEnv = { ...envWithLocalPath(), GOAL_MODE_QUEUE_WORKER: "1" };
+		const importOption = `--import=${pathToFileURL(retryPreload).href}`;
+		if (!childEnv.NODE_OPTIONS?.includes(importOption)) childEnv.NODE_OPTIONS = [childEnv.NODE_OPTIONS, importOption].filter(Boolean).join(" ");
+		this.rpc = factory({ cwd, piBin: findPi(), args, env: childEnv });
 
 		let rawText = "";
 		let settled = false;
@@ -119,8 +123,6 @@ export class QueueWorker extends EventEmitter {
 
 		try {
 			const state = responseData<{ sessionId: string }>(await this.rpc.send({ type: "get_state" }), "get_state");
-			await this.rpc.send({ type: "set_auto_compaction", enabled: false });
-			await this.rpc.send({ type: "set_auto_retry", enabled: false });
 			if (this.cancelled) throw new Error("QueueItem 已取消");
 			this.ev({ kind: "status", status: "running" });
 			await this.rpc.send({ type: "prompt", message: itemPrompt });

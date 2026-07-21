@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentQueue, queueContractFromTask } from "../src/queue-builder.ts";
+import { MAX_AGENT_RETRIES } from "../src/retry-policy.ts";
 
 const task = {
   primaryGoal: "逐条核对接口里的全部产品记录",
@@ -28,6 +29,9 @@ const contract = queueContractFromTask(task, spec);
 assert.equal(contract.primaryGoal, task.primaryGoal);
 assert.deepEqual(contract.skills.map((skill) => skill.name), ["workflow-skill"]);
 assert.deepEqual(contract.deterministicChecks.map((check) => check.type), ["require-no-unresolved", "require-evidence", "require-read-after-write"]);
+assert.equal(contract.maxTransientRetries, MAX_AGENT_RETRIES, "未指定时应统一默认重试 20 次");
+assert.equal(queueContractFromTask(task, { ...spec, maxTransientRetries: 99 }).maxTransientRetries, MAX_AGENT_RETRIES, "队列瞬时重试不得超过 20 次");
+assert.equal(queueContractFromTask(task, { ...spec, maxTransientRetries: 0 }).maxTransientRetries, 0, "显式关闭自动重试必须保留");
 
 const cwd = mkdtempSync(join(tmpdir(), "gm-queue-builder-"));
 const store = createAgentQueue(cwd, task, spec);

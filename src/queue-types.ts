@@ -40,6 +40,7 @@ export interface QueueError {
 	message: string;
 	retryable: boolean;
 	requestId?: string;
+	retryAfterMs?: number;
 	occurredAt: string;
 }
 
@@ -107,6 +108,15 @@ export interface QueueItem {
 	activeAttemptId?: string;
 	/** 人工重新放行后从这里重新计算本轮重试预算，历史 Attempt 仍完整保留。 */
 	retryBudgetStartAttempt?: number;
+	/** 自动重试代际内保持不变；只有用户明确重跑 worker（非仅复核）才递增。 */
+	idempotencyGeneration?: number;
+	/** worker 结果已落盘、仅待监督复核的 Attempt；恢复时禁止重跑 worker。 */
+	pendingReviewAttemptId?: string;
+	/**
+	 * 已消费的“仅复核”自动恢复次数。首次复核为 0；每次审核进程崩溃/租约恢复后递增，
+	 * 最大值由 maxTransientRetries 控制。审核成功或明确人工重试时重置为 0。
+	 */
+	reviewRecoveryCount?: number;
 	resultRef?: string;
 	lastError?: QueueError;
 	waiver?: { reason: string; actor: string; at: string };

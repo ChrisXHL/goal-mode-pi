@@ -41,7 +41,7 @@ export const normalizeUserTaskText = (raw: string) => raw
 	.trim();
 
 export function isSupervisorDirective(raw: string): boolean {
-	return /^\s*【(?:监督|系统限流恢复)/.test(normalizeUserTaskText(raw));
+	return /^\s*【(?:监督|系统(?:限流|故障)恢复)/.test(normalizeUserTaskText(raw));
 }
 
 /** 只有明确的切换措辞才开新任务；普通补充默认继续强化当前目标。 */

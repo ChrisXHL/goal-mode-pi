@@ -3,10 +3,12 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from "node:path";
 import { discoverGoals } from "./discover.ts";
 import { executorBrief } from "./policy.ts";
-import { spawnPiPty } from "./pty-exec.ts";
+import { spawnRecoveringPiPty } from "./pty-exec.ts";
 import { SessionWatch } from "./session-watch.ts";
 import { Supervisor } from "./supervisor.ts";
-import { RateLimitRecovery, RATE_LIMIT_RESUME_PROMPT } from "./rate-limit-recovery.ts";
+import { RateLimitRecovery } from "./rate-limit-recovery.ts";
+import { classifyRetryError, MAX_AGENT_RETRIES, RetryFailureBudget } from "./retry-policy.ts";
+import { startSupervisorWithRetry } from "./supervisor-start-retry.ts";
 import { isSupervisorDirective } from "./task-contract.ts";
 import type { UIEvent } from "./ui-events.ts";
 
@@ -121,7 +123,19 @@ export class Loop extends EventEmitter {
 	/** 交接+验证：默认不限时；显式超时只暂停并保留待办，不能伪装成真实阻塞。 */
 	private runGoal(goal: string): Promise<{ status: "done" | "blocked" | "paused"; findings: string[] }> {
 		return new Promise((resolve) => {
-			const exec = spawnPiPty({ cwd: this.opts.workdir, provider: this.opts.provider, appendSystemPrompt: executorBrief(), extraArgs: ["-a"] });
+			const exec = spawnRecoveringPiPty({
+				cwd: this.opts.workdir,
+				provider: this.opts.provider,
+				appendSystemPrompt: executorBrief(),
+				extraArgs: ["-a"],
+				onRestartWait: (delayMs, attempt, error) => this.ev({
+					kind: "log",
+					level: "warn",
+					text: `执行进程异常中断：${error}。${Math.ceil(delayMs / 1000)} 秒后续接当前目标（第 ${attempt}/${MAX_AGENT_RETRIES} 次）`,
+				}),
+				onRestarted: (attempt) => this.ev({ kind: "log", level: "info", text: `执行进程已恢复，正在从中断点继续（第 ${attempt}/${MAX_AGENT_RETRIES} 次）` }),
+				onRestartsExhausted: (_attempts, error) => this.ev({ kind: "log", level: "warn", text: `执行进程连续 ${MAX_AGENT_RETRIES} 次恢复失败：${error}` }),
+			});
 			const watch = new SessionWatch(exec.sessionDir);
 			const sup = new Supervisor({
 				workdir: this.opts.workdir,
@@ -133,15 +147,24 @@ export class Loop extends EventEmitter {
 			let lastOut = Date.now();
 			let booted = false;
 			let done = false;
+			const supervisorStartupAbort = new AbortController();
+			const retryFailureBudget = new RetryFailureBudget();
 			const start = Date.now();
 			const rateLimitRecovery = new RateLimitRecovery({
-				onWait: (delayMs, attempt, requestId) => this.ev({
+				onWait: (delayMs, attempt, requestId, error) => this.ev({
 					kind: "log",
 					level: "warn",
-					text: `服务限流，${Math.ceil(delayMs / 1000)} 秒后自动恢复当前目标（第 ${attempt} 次长退避${requestId ? `，${requestId}` : ""}）`,
+					text: `${error?.category === "rate_limit" ? "服务限流" : "网络或服务暂时中断"}，${Math.ceil(delayMs / 1000)} 秒后自动恢复当前目标（第 ${attempt}/${MAX_AGENT_RETRIES} 次${requestId ? `，${requestId}` : ""}）`,
 				}),
-				onRetry: () => exec.pty.write(`${RATE_LIMIT_RESUME_PROMPT}\r`),
-			});
+				// Pi TUI 内部已恰好完成 20 次；这里只对最终失败做持久化收口。
+				onRetry: () => undefined,
+				onGiveUp: (_attempts, error, giveUpReason) => {
+					const reason = `${giveUpReason === "exhausted" ? `执行端连续 ${MAX_AGENT_RETRIES} 次恢复仍失败` : "执行端遇到不可自动重试的错误"}：${error.message.slice(0, 160)}`;
+					findings = [...findings, reason];
+					this.ev({ kind: "log", level: "warn", text: reason });
+					finish("blocked");
+				},
+			}, { maxRetries: 0 });
 			exec.pty.onData((d) => {
 				lastOut = Date.now();
 				rateLimitRecovery.observeTerminal(d);
@@ -154,6 +177,7 @@ export class Loop extends EventEmitter {
 				this.currentFinish = undefined;
 				clearInterval(boot);
 				if (timeout) clearTimeout(timeout);
+				supervisorStartupAbort.abort();
 				rateLimitRecovery.cancel();
 				watch.stop();
 				sup.stop();
@@ -165,6 +189,12 @@ export class Loop extends EventEmitter {
 				resolve({ status, findings });
 			};
 			this.currentFinish = finish;
+			exec.pty.onExit((event) => {
+				if (done) return;
+				const reason = event.exitCode === 0 ? "执行进程在目标验收前结束" : `执行进程恢复预算已用尽（exit=${event.exitCode}）`;
+				findings = [...findings, reason];
+				finish(event.exitCode === 0 ? "paused" : "blocked");
+			});
 
 			sup.on("ui", (e: UIEvent) => {
 				this.ev(e); // 监督事件透传给 GUI 右栏
@@ -177,18 +207,54 @@ export class Loop extends EventEmitter {
 
 			// 先监听执行端，再异步初始化监督。启动慢时首条任务会进入 Supervisor 的待处理队列，不能丢。
 			watch.on("user-task", (t) => {
-				if (!isSupervisorDirective(t)) rateLimitRecovery.reset();
+				if (!isSupervisorDirective(t)) {
+					rateLimitRecovery.reset();
+					retryFailureBudget.reset();
+				}
 				sup.onUserTask(t);
 			});
 			watch.on("turn-end", (t) => {
 				rateLimitRecovery.reset();
+				retryFailureBudget.reset();
+				exec.markStable();
 				sup.noteExecutorTurnSettled();
-				void sup.review(t);
+				void sup.review(t).catch((error) => this.ev({ kind: "log", level: "warn", text: `监督验收调度失败：${String(error).slice(0, 160)}` }));
 			});
-			watch.on("turn-cancelled", (reason) => sup.cancelCurrent(reason));
+			watch.on("turn-cancelled", (reason) => {
+				retryFailureBudget.reset();
+				exec.markStable();
+				sup.cancelCurrent(reason);
+			});
+			watch.on("turn-failed", (reason) => {
+				const classified = classifyRetryError(reason);
+				if (classified.retryable) {
+					if (!retryFailureBudget.noteFailure()) return;
+				}
+				const finding = classified.retryable
+					? `执行端 ${MAX_AGENT_RETRIES} 次重试已用尽：${classified.message.slice(0, 160)}`
+					: `执行端遇到不可重试错误：${classified.message.slice(0, 160)}`;
+				findings = [...findings, finding];
+				this.ev({ kind: "log", level: "warn", text: finding });
+				finish("blocked");
+			});
 			watch.start();
-			void sup.start().catch((error) => {
-				this.ev({ kind: "log", level: "warn", text: `监督初始化失败，执行任务仍保留：${String(error).slice(0, 160)}` });
+			void startSupervisorWithRetry(() => sup.start(), {
+				signal: supervisorStartupAbort.signal,
+				onWait: (delayMs, retry, error) => this.ev({
+					kind: "log",
+					level: "warn",
+					text: `监督初始化暂时失败：${error.message.slice(0, 120)}。${Math.ceil(delayMs / 1000)} 秒后重试（第 ${retry}/${MAX_AGENT_RETRIES} 次）`,
+				}),
+			}).then((result) => {
+				if (result.ok || result.reason === "cancelled" || done) return;
+				const reason = result.reason === "exhausted"
+					? `监督初始化连续 ${MAX_AGENT_RETRIES} 次重试仍失败：${result.error.message.slice(0, 160)}`
+					: result.reason === "unsafe_to_retry"
+						? "当前监督初始化未能安全终止，为避免叠加悬挂会话已停止"
+						: `监督初始化遇到不可重试错误：${result.error.message.slice(0, 160)}`;
+				findings = [...findings, reason];
+				this.ev({ kind: "log", level: "warn", text: reason });
+				finish("blocked");
 			});
 
 			const boot = setInterval(() => {

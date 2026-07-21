@@ -19,14 +19,18 @@ export function queueExecutorSystemPrompt(contract: QueueContract): string {
 		`1. 只处理当前 Item，不能读取、推断或修改其他 Item。\n` +
 		`2. 先用 1-5 个真正影响结果的变量建立可复算的最小判断，再执行。\n` +
 		`3. 不确定内容放入 unresolved，禁止猜测。\n` +
-		`4. 外部写入必须使用给定 idempotency key，并在写后重新读取验证。\n` +
+		`4. 任何实际变更都必须使用给定 idempotency key，写入后重新读取验证，并在 writeback 中原样回传该 key。\n` +
 		`5. 最终必须只在 ${QUEUE_RESULT_OPEN} 与 ${QUEUE_RESULT_CLOSE} 之间输出一个 JSON 对象；标签外可以有极短说明，但不能宣布整批任务完成。\n` +
 		`6. 结果中的 contractHash、inputDigest、Skill 名称和哈希必须原样返回。\n` +
 		`领域输出 schema：\n${json(contract.outputSchema)}`;
 }
 
+export function queueItemIdempotencyKey(contract: QueueContract, item: QueueItem): string {
+	return `${contract.queueId}:${item.id}:g${item.idempotencyGeneration ?? 0}`;
+}
+
 export function queueItemPrompt(contract: QueueContract, item: QueueItem, input: unknown, attemptId: string): string {
-	const idempotencyKey = `${contract.queueId}:${item.id}:v${item.version + 1}`;
+	const idempotencyKey = queueItemIdempotencyKey(contract, item);
 	const template = contract.itemPromptTemplate
 		.replaceAll("{{queue_id}}", contract.queueId)
 		.replaceAll("{{item_id}}", item.id)

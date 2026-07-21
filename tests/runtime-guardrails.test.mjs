@@ -16,7 +16,8 @@ assert.match(loop, /GOAL_TIMEOUT_MS \?\? 0/, "loop 默认不能有隐藏的五�
 assert.match(server, /GOAL_TIMEOUT_MS \?\? 0/, "GUI loop 默认不能有隐藏截止时间");
 assert.match(loop, /finish\("paused"\)/, "显式超时或用户停止必须保留为暂停");
 assert.match(loop, /if \(status !== "paused"\) markBacklog/, "暂停不能把 backlog 标成阻塞或完成");
-assert.ok(loop.indexOf('watch.start();') < loop.indexOf('void sup.start()'), "loop 必须先监听首条用户任务，再等待监督端初始化");
+assert.ok(loop.indexOf('watch.start();') < loop.indexOf('void startSupervisorWithRetry('),
+  "loop 必须先监听首条用户任务，再异步初始化带重试的监督端");
 assert.match(worker, /contract\.itemTimeoutMs \?\? 0/, "队列 Item 默认必须不限时");
 assert.doesNotMatch(worker, /900_000|15 \* 60/, "不能恢复旧的 15 分钟隐藏超时");
 assert.match(builder, /itemTimeoutMs: Math\.max\(0, Math\.floor\(spec\.itemTimeoutMs \?\? 0\)\)/);

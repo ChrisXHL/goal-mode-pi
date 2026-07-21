@@ -14,6 +14,11 @@ execFileSync(process.execPath, ["--check", join(root, "renderer/app.js")], { std
 for (const id of ["newQueueBtn", "queueGoal", "queuePrompt", "queueItems", "queueParallel", "queueConcurrency", "queueSemanticRedos", "queueTransientRetries", "queueItemTimeoutMinutes", "projectQueues"]) {
   assert.match(html, new RegExp(`id="${id}"`), `项目页缺少 ${id}`);
 }
+const transientRetryInput = html.match(/<input[^>]*id="queueTransientRetries"[^>]*>/)?.[0] || "";
+assert.match(transientRetryInput, /max="20"/, "队列重试输入上限必须是 20");
+assert.match(transientRetryInput, /value="20"/, "队列重试默认值必须是 20");
+assert.match(transientRetryInput, /429/, "界面必须明确 429 计入同一重试预算");
+assert.doesNotMatch(transientRetryInput, /不消耗/, "界面不能再宣称 429 无限重试");
 assert.match(renderer, /function parseQueueItems\(raw\)/, "必须能把行或 JSON 数组变成 Item");
 assert.match(renderer, /function queueAction\(queueId, action/, "队列控制必须走统一 API");
 assert.match(renderer, /pause", \{ mode: "drain" \}/, "必须支持当前 Item 收尾后暂停");

@@ -7,6 +7,7 @@ import { captureTaskContract, isContinuationOnly, isSupervisorDirective, loadTas
 import { loadProgressivePlan, needsWorkBreakdown, progressivePlanBrief, saveProgressivePlan, validateWorkPlan, type WorkItem } from "./progressive-plan.ts";
 import { loadGoalLedger, needsGoalLedger, saveGoalLedger, validateGoalLedger, type GoalLedgerItem } from "./goal-ledger.ts";
 import { createAgentQueue } from "./queue-builder.ts";
+import { MAX_AGENT_RETRIES } from "./retry-policy.ts";
 import { loadState } from "./state.ts";
 import { isCurrentTaskLedger, loadTaskLedger, saveTaskLedger, validateRequirements, type AttemptOutcome, type BlockerKind, type EvidenceKind, type GapStatus } from "./task-ledger.ts";
 import { freezeProblem, isProductTask, loadProductRequirements, saveProductRequirements, validateProductRequirements, type ProductRequirement } from "./product-requirement-ledger.ts";
@@ -288,7 +289,7 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 			markCompactionParticipant(cwd, "executor", "compacting", checkpoint, "", scopeId);
 			ctx.compact({
 			customInstructions:
-				`为 goal-mode 生成高保真工作摘要。执行端与监督端必须以这个共享检查点为同一事实源：${JSON.stringify(checkpoint)}。必须保留：最新用户真实目标与纠正；当前 Minimum Viable Model/单点契约 ${JSON.stringify(currentFocus ?? {})}；` +
+				`为 goal-mode 生成高保真工作摘要。执行端与监督端必须以这个共享检查点为同一事实源：${JSON.stringify(checkpoint)}。必须完整保留 goalAnchor（主目标、全部用户要求、未验收项、当前唯一阶段、关键缺口和下一步）；它是压缩后继续推进而不是只复盘上一轮的硬约束。还必须保留：最新用户真实目标与纠正；当前 Minimum Viable Model/单点契约 ${JSON.stringify(currentFocus ?? {})}；` +
 				`用户偏好与不可牺牲约束；已验证事实和被推翻假设；关键决策及理由；修改/读取的文件；测试命令和结果；未完成事项与唯一下一步。\n\n${taskContractBrief(currentTaskContract ?? loadTaskContract(cwd, scopeId))}` +
 				`\n删除：与上述任务契约无关的重复 skill 正文、原始工具长输出、已被替代的草稿、重复解释和与当前点无关的旧细节。不要把不确定内容总结成事实。`,
 			onComplete: () => {
@@ -413,7 +414,7 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 			require_evidence: Type.Optional(Type.Boolean()),
 			require_read_after_write: Type.Optional(Type.Boolean()),
 			max_semantic_redos: Type.Optional(Type.Number({ minimum: 0, description: "单条结构/证据不达标时自动重做次数" })),
-			max_transient_retries: Type.Optional(Type.Number({ minimum: 0, description: "单条网络/5xx 重试次数；429 不消耗该预算" })),
+			max_transient_retries: Type.Optional(Type.Number({ minimum: 0, maximum: MAX_AGENT_RETRIES, description: `单条网络/5xx/429 最多重试次数，上限 ${MAX_AGENT_RETRIES}` })),
 			item_timeout_minutes: Type.Optional(Type.Number({ minimum: 0, description: "单条墙钟预算；0 或不填表示不限时" })),
 			start_immediately: Type.Optional(Type.Boolean({ description: "应用服务在线时创建后立即运行；否则保留为待开始" })),
 		}),

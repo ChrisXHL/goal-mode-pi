@@ -22,6 +22,7 @@ export interface WatchEvents {
 	"user-task": (text: string) => void;
 	"turn-end": (assistantText: string) => void;
 	"turn-cancelled": (reason: string) => void;
+	"turn-failed": (reason: string) => void;
 }
 
 /** pi 会把自动注入的 skill 正文和真实提问放在同一条 user message；监督/历史只应看用户真正输入的部分。 */
@@ -162,6 +163,14 @@ export class SessionWatch extends EventEmitter {
 				this.pendingAssistant = "";
 				this.sawAssistantSinceTask = false;
 				this.emit("turn-cancelled", o.message.errorMessage || "执行端已取消生成");
+				return;
+			}
+			if (o.message.stopReason === "error") {
+				// Pi 可能随后从同一 turn 原生重试；错误轮的残余文本绝不能被当成正常交付送给监督端。
+				if (this.idle) clearTimeout(this.idle);
+				this.pendingAssistant = "";
+				this.sawAssistantSinceTask = false;
+				this.emit("turn-failed", o.message.errorMessage || "执行端模型调用失败");
 				return;
 			}
 			// 一轮里大量 assistant 消息只有 thinking+toolCall(文本为空)，只累积真正的可见文本

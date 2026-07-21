@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import { capabilityDecisionBrief } from "./capability-catalog.ts";
 import type { QueueContract, QueueItem, QueueReviewDecision, QueueRunResult } from "./queue-types.ts";
 import type { QueueValidationReport } from "./queue-validator.ts";
+import { createAgentRetrySettingsManager, installAgentRetryBackoff, installAgentRetryClassifier, installCompactionRetry } from "./retry-policy.ts";
 
 export interface QueueReviewInput {
 	contract: QueueContract;
@@ -19,7 +20,13 @@ export interface QueueReviewInput {
 }
 
 export interface QueueReviewerLike {
-	review(input: QueueReviewInput): Promise<QueueReviewDecision>;
+	review(input: QueueReviewInput, signal?: AbortSignal): Promise<QueueReviewDecision>;
+}
+
+function reviewCancelledError(): Error {
+	const error = new Error("条目监督复核已取消");
+	error.name = "AbortError";
+	return error;
 }
 
 export class QueueReviewer implements QueueReviewerLike {
@@ -29,8 +36,10 @@ export class QueueReviewer implements QueueReviewerLike {
 		this.cwd = cwd;
 	}
 
-	async review(input: QueueReviewInput): Promise<QueueReviewDecision> {
+	async review(input: QueueReviewInput, signal?: AbortSignal): Promise<QueueReviewDecision> {
+		if (signal?.aborted) throw reviewCancelledError();
 		let decision: QueueReviewDecision | undefined;
+		let finalMessageError = "";
 		const extension = (pi: ExtensionAPI) => {
 			pi.registerTool({
 				name: "submit_queue_review",
@@ -53,9 +62,11 @@ export class QueueReviewer implements QueueReviewerLike {
 				},
 			});
 		};
+		const settingsManager = createAgentRetrySettingsManager(this.cwd);
 		const resourceLoader = new DefaultResourceLoader({
 			cwd: this.cwd,
 			agentDir: getAgentDir(),
+			settingsManager,
 			appendSystemPromptOverride: (base) => [
 				...base,
 				"你是队列条目监督。只核验当前一个 Item，不重新审整批目标，不读取其他 Item，不替执行端修改业务产出。必须调用 submit_queue_review 给出结构化结论。",
@@ -66,10 +77,28 @@ export class QueueReviewer implements QueueReviewerLike {
 		const { session } = await createAgentSession({
 			cwd: this.cwd,
 			resourceLoader,
+			settingsManager,
 			excludeTools: ["edit", "write"],
 			sessionManager: SessionManager.inMemory(this.cwd),
 		});
+		installAgentRetryClassifier(session);
+		installAgentRetryBackoff(session);
+		installCompactionRetry(session);
+		const unsubscribe = session.subscribe((event) => {
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				// 中间 error 会被同一 AgentSession continue；后续成功消息会清掉它。
+				finalMessageError = event.message.stopReason === "error" ? event.message.errorMessage || "条目监督模型调用出错" : "";
+			} else if (event.type === "auto_retry_end" && !event.success) {
+				finalMessageError = event.finalError || finalMessageError || "条目监督模型调用出错";
+			}
+		});
+		let abortPromise: Promise<void> | undefined;
+		const abortReview = () => {
+			abortPromise ??= session.abort();
+		};
+		signal?.addEventListener("abort", abortReview, { once: true });
 		try {
+			if (signal?.aborted) throw reviewCancelledError();
 			const capabilities = capabilityDecisionBrief(resourceLoader.getSkills().skills.map((skill) => skill.name), session.getActiveToolNames());
 			await session.prompt(
 				`【QueueContract】\n${JSON.stringify(input.contract)}\n\n` +
@@ -80,11 +109,14 @@ export class QueueReviewer implements QueueReviewerLike {
 				`${capabilities}\n\n` +
 				"检查结论是否由证据支持、变化是否符合当前合同、是否仍有猜测或来源冲突。只对这一条调用 submit_queue_review。",
 			);
+			if (signal?.aborted) throw reviewCancelledError();
 		} finally {
+			signal?.removeEventListener("abort", abortReview);
+			if (abortPromise) await abortPromise.catch(() => undefined);
+			unsubscribe();
 			session.dispose();
 		}
-		if (!decision) throw new Error("条目监督没有提交结构化结论");
+		if (!decision) throw new Error(finalMessageError || "条目监督没有提交结构化结论");
 		return decision;
 	}
 }
-

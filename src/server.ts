@@ -13,7 +13,10 @@ import { sessionHasUserInteraction } from "./session-reuse.ts";
 import { automaticSessionTitle } from "./session-title.ts";
 import { listQueueIds, QueueStore, queueStats } from "./queue-store.ts";
 import type { QueueContractSpec, QueueItemInput, QueueWireEvent } from "./queue-types.ts";
-import { RateLimitRecovery, RATE_LIMIT_RESUME_PROMPT } from "./rate-limit-recovery.ts";
+import { RateLimitRecovery } from "./rate-limit-recovery.ts";
+import { classifyRetryError, MAX_AGENT_RETRIES, RetryFailureBudget } from "./retry-policy.ts";
+import { PendingRunInputHandoff } from "./run-input-handoff.ts";
+import { startSupervisorWithRetry } from "./supervisor-start-retry.ts";
 import { isSupervisorDirective } from "./task-contract.ts";
 
 /**
@@ -57,7 +60,84 @@ type ActiveLoop = {
 	runOnce(): Promise<unknown>;
 };
 let activeLoop: ActiveLoop | undefined;
-const activeRuns = new Map<string, { cwd: string; sessionId: string }>();
+type InterruptedRun = {
+	cwd: string;
+	sessionId: string;
+	turnInFlight: boolean;
+	retryableFailures: number;
+	pendingInput?: string;
+	pendingSupervisorReview?: string;
+	expiresAt: number;
+};
+type ActiveRun = {
+	cwd: string;
+	sessionId: string;
+	connectionId: symbol;
+	connectionGeneration: number;
+	isTurnInFlight(): boolean;
+	retryableFailures(): number;
+	pendingInput(): string;
+	pendingSupervisorReview(): string | undefined;
+	stop(): Promise<boolean>;
+};
+type RunConnectionClaim = {
+	cwd: string;
+	connectionId: symbol;
+	generation: number;
+	closed: boolean;
+	sessionId?: string;
+};
+const activeRuns = new Map<string, ActiveRun>();
+const interruptedRuns = new Map<string, InterruptedRun>();
+const runConnectionClaims = new Map<string, RunConnectionClaim>();
+// WebSocket 已收到、但尚未来得及交给 RecoveringPty 的终端输入。它独立于 session，
+// 因此首次冷启动尚未分配 sessionId 时连续断线也能交给下一代 connection。
+const pendingRunInputs = new PendingRunInputHandoff();
+type SessionTerminationBarrier = { owner: symbol; promise: Promise<boolean> };
+const sessionTerminationBarriers = new Map<string, SessionTerminationBarrier>();
+const sessionTerminationKey = (cwd: string, sessionId: string) => `${cwd}\0${sessionId}`;
+let nextRunConnectionGeneration = 0;
+
+/**
+ * 断线状态必须在新连接真正接管前就有可恢复副本。条件删除让旧 TTL 不会删掉
+ * 后来写入的更新记录。
+ */
+function rememberInterruptedRun(runToken: string, state: Omit<InterruptedRun, "expiresAt">): InterruptedRun {
+	const interrupted = { ...state, expiresAt: Date.now() + 60_000 };
+	interruptedRuns.set(runToken, interrupted);
+	setTimeout(() => {
+		if (interruptedRuns.get(runToken) === interrupted) interruptedRuns.delete(runToken);
+	}, 60_000);
+	return interrupted;
+}
+
+const TERMINAL_INPUT_PROTOCOL = "goal-mode-pi-terminal-v1";
+
+function terminalInputFromSocketMessage(message: string): string {
+	if (message.startsWith("{")) {
+		try {
+			const parsed = JSON.parse(message) as { type?: unknown; protocol?: unknown };
+			if (parsed.type === "resize" || (parsed.type === "input" && parsed.protocol === TERMINAL_INPUT_PROTOCOL)) return "";
+		} catch {
+			// 不是控制帧的普通输入照常交给终端。
+		}
+	}
+	return message;
+}
+
+function reliableTerminalInputFromSocketMessage(message: string): { clientInputId: string; text: string } | undefined {
+	if (!message.startsWith("{")) return undefined;
+	try {
+		const parsed = JSON.parse(message) as { type?: unknown; protocol?: unknown; clientInputId?: unknown; data?: unknown };
+		if (parsed.type !== "input" || parsed.protocol !== TERMINAL_INPUT_PROTOCOL) return undefined;
+		return {
+			clientInputId: typeof parsed.clientInputId === "string" ? parsed.clientInputId : "",
+			text: typeof parsed.data === "string" ? parsed.data : "",
+		};
+	} catch {
+		return undefined;
+	}
+}
 
 type ActiveQueueCoordinator = {
 	store: QueueStore;
@@ -239,7 +319,7 @@ async function loadLiveRuntime() {
 		import("./supervisor.ts"),
 		import("./policy.ts"),
 	]);
-	return { spawnPiPty: ptyExec.spawnPiPty, Supervisor: supervisor.Supervisor, executorBrief: policy.executorBrief };
+	return { spawnRecoveringPiPty: ptyExec.spawnRecoveringPiPty, Supervisor: supervisor.Supervisor, executorBrief: policy.executorBrief };
 }
 
 // —— 项目列表（全局，跨项目）+ 每个项目的历史（读它自己的 .goal-mode-pi/loop-log.md）——
@@ -511,9 +591,18 @@ const server = createServer((req, res) => {
 		return;
 	}
 	if (url.pathname === "/run/info" && req.method === "GET") {
-		const run = activeRuns.get(url.searchParams.get("run") || "");
-		if (!run) return void res.writeHead(404).end("run not found");
-		res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify(run));
+		const runToken = url.searchParams.get("run") || "";
+		const run = activeRuns.get(runToken);
+		const claim = runConnectionClaims.get(runToken);
+		// claim 只表示“这条连接赢得初始化权”，不是应用层 ready。必须等同代际的
+		// ActiveRun 已建好，前端才可启动稳定计时并清零重连预算。
+		if (!run || !claim || run.connectionId !== claim.connectionId)
+			return void res.writeHead(404, { "Cache-Control": "no-store" }).end("run not ready");
+		res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }).end(JSON.stringify({
+			cwd: run.cwd,
+			sessionId: run.sessionId,
+			connectionGeneration: run.connectionGeneration,
+		}));
 		return;
 	}
 
@@ -604,48 +693,260 @@ wss.on("connection", async (ws, req) => {
 	const qsess = new URL(req.url ?? "/", "http://localhost").searchParams.get("session") || "";
 	const requestedRunToken = new URL(req.url ?? "/", "http://localhost").searchParams.get("run") || "";
 	const runToken = /^[\w.-]{1,100}$/.test(requestedRunToken) ? requestedRunToken : "";
+	// 用户明确选择“新建会话”时，绝不能把尚未输入的旧空会话塞回去。
+	const forceNewSession = new URL(req.url ?? "/", "http://localhost").searchParams.get("new") === "1";
 	const requestedSessionId = /^[\w.-]+$/.test(qsess) && existsSync(join(cwd, ".goal-mode-pi", "sessions", qsess)) ? qsess : undefined;
-	// 即使前端尚未来得及查询（例如应用启动或旧版页面），也不要重复创建未互动会话。
-	const resumeSessionId = requestedSessionId || reusableEmptySession(cwd);
+	const previousRun = runToken ? activeRuns.get(runToken) : undefined;
+	const interruptedRun = runToken ? interruptedRuns.get(runToken) : undefined;
+	const resumableInterruptedSession = interruptedRun && interruptedRun.expiresAt > Date.now() && interruptedRun.cwd === cwd && existsSync(join(cwd, ".goal-mode-pi", "sessions", interruptedRun.sessionId))
+		? interruptedRun.sessionId
+		: undefined;
+	// 断线恢复与旧版页面仍可复用空会话；用户明确新建时则必须生成独立会话。
+	const resumeSessionId = requestedSessionId || previousRun?.sessionId || resumableInterruptedSession || (forceNewSession ? undefined : reusableEmptySession(cwd));
+	const canResumeInterrupted = !!interruptedRun && interruptedRun.expiresAt > Date.now() && interruptedRun.cwd === cwd && interruptedRun.sessionId === resumeSessionId;
+	const initialTurnInFlight = previousRun?.isTurnInFlight() ?? (canResumeInterrupted ? interruptedRun!.turnInFlight : false);
+	const retryFailureBudget = new RetryFailureBudget(previousRun?.retryableFailures() ?? (canResumeInterrupted ? interruptedRun!.retryableFailures : 0));
+	const inheritedSupervisorReview = previousRun?.pendingSupervisorReview() ?? (canResumeInterrupted ? interruptedRun!.pendingSupervisorReview : undefined);
+
+	// 同步抢占 runToken，必须发生在第一个 await 之前。两个重连即使同时进入，只有
+	// 最新 generation 能越过后面的 CAS 并创建 Pi；旧 generation 的广播也从此静默。
+	const connectionId = Symbol(runToken || "anonymous-run");
+	const connectionGeneration = ++nextRunConnectionGeneration;
+	// 上一代 connection 可能还停在 runtime/旧进程终止等待阶段，尚未拥有 session。
+	// 先同步接管它已收到的终端输入，再替换 claim，连续重连也不会把键入留在 loser 中。
+	const connectionPendingInput = pendingRunInputs.claim(runToken, cwd, connectionId);
+	const statePendingInput = previousRun ? previousRun.pendingInput() : (canResumeInterrupted ? interruptedRun!.pendingInput ?? "" : "");
+	const inheritedPendingInput = `${statePendingInput}${connectionPendingInput}`.slice(-65_536);
+	const connectionClaim: RunConnectionClaim = {
+		cwd,
+		connectionId,
+		generation: connectionGeneration,
+		closed: false,
+		...(resumeSessionId ? { sessionId: resumeSessionId } : {}),
+	};
+	if (runToken) runConnectionClaims.set(runToken, connectionClaim);
+	const ownsConnectionClaim = () => !runToken || runConnectionClaims.get(runToken)?.connectionId === connectionId;
+	const broadcastRun = (e: UIEvent) => {
+		if (ownsConnectionClaim()) broadcast({ ...e, runToken });
+	};
+	let socketClosed = false;
+	let cleanupRuntime: (() => void) | undefined;
+	ws.once("close", () => {
+		socketClosed = true;
+		connectionClaim.closed = true;
+		if (cleanupRuntime) cleanupRuntime();
+		else if (runToken && ownsConnectionClaim()) runConnectionClaims.delete(runToken);
+	});
+	// WebSocket 握手早于动态 runtime 初始化。首个 await 前先接住所有帧，等 PTY、
+	// retry controller 和 Supervisor 都建好后再按原顺序消费，冷启动输入不能落地即丢。
+	let socketMessageHandler: ((message: string) => void) | undefined;
+	let drainReliableInputs = (): void => undefined;
+	let earlySocketMessages: string[] = [];
+	let earlySocketBytes = 0;
+	const acceptReliableInput = (message: string): boolean => {
+		const input = reliableTerminalInputFromSocketMessage(message);
+		if (!input) return false;
+		const result = pendingRunInputs.acceptInput(runToken, cwd, connectionId, input.clientInputId, input.text);
+		if (ws.readyState === ws.OPEN && ownsConnectionClaim()) {
+			try {
+				if (result.status === "accepted" || result.status === "duplicate") {
+					// ACK 只能发生在输入已进入 runToken 交接槽或已命中去重墓碑之后。
+					ws.send(JSON.stringify({ protocol: TERMINAL_INPUT_PROTOCOL, type: "input-ack", clientInputId: input.clientInputId }));
+				} else {
+					ws.send(JSON.stringify({ protocol: TERMINAL_INPUT_PROTOCOL, type: "input-nack", clientInputId: input.clientInputId, reason: result.reason }));
+				}
+			} catch {
+				// ACK 丢失时客户端保留同一编号并在重连后重发；服务端去重后只会再次 ACK。
+			}
+		}
+		if (result.status !== "rejected") drainReliableInputs();
+		return true;
+	};
+	ws.on("message", (raw) => {
+		if (!ownsConnectionClaim()) return;
+		const message = raw.toString();
+		if (acceptReliableInput(message)) return;
+		if (socketMessageHandler) return void socketMessageHandler(message);
+		pendingRunInputs.append(runToken, cwd, connectionId, terminalInputFromSocketMessage(message));
+		earlySocketMessages.push(message);
+		earlySocketBytes += Buffer.byteLength(message);
+		while (earlySocketBytes > 65_536 && earlySocketMessages.length > 1) {
+			earlySocketBytes -= Buffer.byteLength(earlySocketMessages.shift()!);
+		}
+	});
+
+	// 先写一份可恢复交接记录再停止旧进程。即使新连接在动态加载期间也断了，
+	// 下一条连接仍能拿到 session、同轮失败预算和待监督验收。
+	if (runToken && resumeSessionId) {
+		rememberInterruptedRun(runToken, {
+			cwd,
+			sessionId: resumeSessionId,
+			turnInFlight: initialTurnInFlight,
+			retryableFailures: retryFailureBudget.failures,
+			// connectionPendingInput 仍由 runToken 交接槽持有；这里仅快照旧 PTY 的
+			// 未送达输入，避免下一次重连从两个所有者各取一份而重复提交。
+			...(statePendingInput ? { pendingInput: statePendingInput } : {}),
+			...(inheritedSupervisorReview ? { pendingSupervisorReview: inheritedSupervisorReview } : {}),
+		});
+	}
+	// 必须先停旧进程再打开同一 session；新 claim 已生效，所以旧 generation 的
+	// supervisor.stop()/迟到事件不会污染新连接。
+	const pendingTerminations: Promise<boolean>[] = [];
+	if (resumeSessionId) {
+		const barrier = sessionTerminationBarriers.get(sessionTerminationKey(cwd, resumeSessionId));
+		if (barrier) pendingTerminations.push(barrier.promise);
+	}
+	if (previousRun) pendingTerminations.push(previousRun.stop());
+	if (pendingTerminations.length) {
+		const stopped = (await Promise.all(pendingTerminations)).every(Boolean);
+		if (socketClosed || !ownsConnectionClaim()) {
+			if (!socketClosed && ws.readyState === ws.OPEN) ws.close(4409, "superseded-while-stopping");
+			return;
+		}
+		if (!stopped) {
+			ws.send("\x1b[31m旧执行进程未能安全退出；为避免同一任务并行双写，本次不启动新进程。\x1b[0m\r\n");
+			ws.close(1011, "previous-process-still-running");
+			return;
+		}
+	}
 
 	// 直到用户明确进入会话才加载 pi 与监督器；首屏项目列表不为它们付冷启动成本。
 	let runtime: Awaited<ReturnType<typeof loadLiveRuntime>>;
 	try {
 		runtime = await loadLiveRuntime();
 	} catch (err) {
-		ws.send(`\x1b[31m加载执行环境失败：${String(err)}\x1b[0m\r\n`);
-		ws.close();
+		if (!socketClosed && ownsConnectionClaim()) {
+			ws.send(`\x1b[31m加载执行环境失败：${String(err)}\x1b[0m\r\n`);
+			ws.close(1011, "runtime-load-failed");
+		}
+		return;
+	}
+	if (socketClosed || !ownsConnectionClaim()) {
+		if (!socketClosed && ws.readyState === ws.OPEN) ws.close(4409, "superseded-before-spawn");
 		return;
 	}
 	// pi 起不来（权限/依赖缺失等）→ 明确告知并关闭，让前端重连/提示，而不是留一个能聚焦却打不了字的死终端
-	let exec: ReturnType<typeof runtime.spawnPiPty>;
+	let exec: ReturnType<typeof runtime.spawnRecoveringPiPty>;
+	let processRecoveryExhausted = false;
 	try {
-		exec = runtime.spawnPiPty({ cwd, provider: PROVIDER, appendSystemPrompt: runtime.executorBrief(), resumeSessionId });
+		exec = runtime.spawnRecoveringPiPty({
+			cwd,
+			provider: PROVIDER,
+			appendSystemPrompt: runtime.executorBrief(),
+			resumeSessionId,
+			initialTurnInFlight,
+			initialPendingInput: inheritedPendingInput,
+			onRestartWait: (delayMs, attempt, error) => broadcastRun({
+				kind: "log",
+				level: "warn",
+				text: `执行进程异常中断：${error}。${Math.ceil(delayMs / 1000)} 秒后续接同一会话（第 ${attempt}/${MAX_AGENT_RETRIES} 次）`,
+			}),
+			onRestarted: (attempt) => broadcastRun({ kind: "log", level: "info", text: `执行进程已恢复，正在从中断点继续（第 ${attempt}/${MAX_AGENT_RETRIES} 次）` }),
+			onRestartsExhausted: (_attempts, error) => {
+				processRecoveryExhausted = true;
+				broadcastRun({ kind: "log", level: "warn", text: `执行进程连续 ${MAX_AGENT_RETRIES} 次恢复失败，已停止自动重试：${error}` });
+			},
+		});
 	} catch (err) {
-		ws.send(`\x1b[31m启动 pi 失败：${String(err)}\x1b[0m\r\n`);
-		ws.close();
+		if (!socketClosed && ownsConnectionClaim()) {
+			ws.send(`\x1b[31m启动 pi 失败：${String(err)}\x1b[0m\r\n`);
+			ws.close(1011, "pi-spawn-failed");
+		}
 		return;
 	}
-	if (runToken) activeRuns.set(runToken, { cwd, sessionId: exec.sessionId });
-	const broadcastRun = (e: UIEvent) => broadcast({ ...e, runToken });
+	const terminationKey = sessionTerminationKey(cwd, exec.sessionId);
+	let terminationBarrier: SessionTerminationBarrier | undefined;
+	let stopSupervisorAndWait: () => Promise<boolean> = async () => true;
+	let waitSupervisorFullyStopped: () => Promise<boolean> = async () => true;
+	const beginTermination = (): Promise<boolean> => {
+		if (terminationBarrier) return terminationBarrier.promise;
+		// 执行端和监督端共享同一个接管屏障。只等 PTY 会让旧监督仍可运行
+		// bash/edit/write，与新代监督并行修改同一项目。
+		const executorStop = exec.stopAndWait();
+		const supervisorStop = stopSupervisorAndWait();
+		const supervisorFullyStopped = waitSupervisorFullyStopped();
+		const promise = Promise.allSettled([executorStop, supervisorStop]).then(([executor, supervisor]) =>
+			executor.status === "fulfilled" && executor.value === true
+				&& supervisor.status === "fulfilled" && supervisor.value === true,
+		);
+		const eventual = Promise.allSettled([executorStop, supervisorFullyStopped]).then(([executor, supervisor]) =>
+			executor.status === "fulfilled" && executor.value === true
+				&& supervisor.status === "fulfilled" && supervisor.value === true,
+		);
+		terminationBarrier = { owner: connectionId, promise };
+		sessionTerminationBarriers.set(terminationKey, terminationBarrier);
+		void eventual.then((stopped) => {
+			if (stopped && terminationBarrier && sessionTerminationBarriers.get(terminationKey) === terminationBarrier) {
+				sessionTerminationBarriers.delete(terminationKey);
+			}
+		});
+		return promise;
+	};
+	// spawn 当前是同步的，但仍做一次 CAS：未来实现若在内部引入异步初始化，旧
+	// generation 也只能杀掉自己，不能覆盖最新 owner。
+	if (socketClosed || !ownsConnectionClaim()) {
+		await beginTermination();
+		if (!socketClosed && ws.readyState === ws.OPEN) ws.close(4409, "superseded-after-spawn");
+		return;
+	}
+	// 初始交接文本已经由 RecoveringPty 持有（尚未写入时也可从 exec.pendingInput 取回）；
+	// 这里只消费上一代前缀。本连接在初始化 await 期间新收到的帧仍留在全局交接槽。
+	pendingRunInputs.consume(runToken, connectionId, connectionPendingInput);
+	connectionClaim.sessionId = exec.sessionId;
+	let pendingSupervisorReview = inheritedSupervisorReview;
+	let supervisorReviewGeneration = inheritedSupervisorReview ? 1 : 0;
+	const supervisorStartupAbort = new AbortController();
+	// 浏览器网络断线后可能在服务端尚未感知旧 socket 时重连。同一 runToken 只保留
+	// 一个执行进程，避免两个 Pi 同时续跑同一 session 并重复外部写入。
+	if (runToken) {
+		activeRuns.set(runToken, {
+			cwd,
+			sessionId: exec.sessionId,
+			connectionId,
+			connectionGeneration,
+			isTurnInFlight: () => exec.hasTurnInFlight(),
+			retryableFailures: () => retryFailureBudget.failures,
+			pendingInput: () => exec.pendingInput(),
+			pendingSupervisorReview: () => pendingSupervisorReview,
+			stop: async () => {
+				supervisorStartupAbort.abort();
+				try {
+					if (ws.readyState === ws.OPEN) ws.close(4409, "superseded");
+				} catch {}
+				return beginTermination();
+			},
+		});
+		interruptedRuns.delete(runToken);
+	}
 
 	// 【关键】先接通【输入↔pty】这条命脉——它绝不能因为下面历史/监督初始化抛错而绑不上。
 	// （历史上正是：spawnPiPty 之后某步同步抛异常 → ws.on('message') 没绑上 → 终端能聚焦却打不了字）
+	let settleSessionFailure = (_reason: string): void => undefined;
 	const rateLimitRecovery = new RateLimitRecovery({
-		onWait: (delayMs, attempt, requestId) => broadcastRun({
+		onWait: (delayMs, attempt, requestId, error) => broadcastRun({
 			kind: "log",
 			level: "warn",
-			text: `服务限流，Pi 自带重试已用尽；${Math.ceil(delayMs / 1000)} 秒后自动从断点恢复（第 ${attempt} 次长退避${requestId ? `，${requestId}` : ""}）`,
+			text: `${error?.category === "rate_limit" ? "服务限流" : "网络或服务暂时中断"}，Pi 自带重试已用尽；${Math.ceil(delayMs / 1000)} 秒后自动从断点恢复（第 ${attempt}/${MAX_AGENT_RETRIES} 次${requestId ? `，${requestId}` : ""}）`,
 		}),
-		onRetry: () => exec.pty.write(`${RATE_LIMIT_RESUME_PROMPT}\r`),
-	});
+		// Pi TUI 本身已由运行期覆盖统一为 20 次；此层只识别最终失败并收口，不再叠加第二套请求预算。
+		onRetry: () => undefined,
+		onGiveUp: (_attempts, error, reason) => {
+			exec.markStable();
+			settleSessionFailure(`${reason === "exhausted" ? `执行端连续 ${MAX_AGENT_RETRIES} 次恢复仍失败` : "执行端遇到不可自动重试的错误"}：${error.message.slice(0, 160)}`);
+		},
+	}, { maxRetries: 0 });
 	exec.pty.onData((d) => {
+		if (!ownsConnectionClaim()) return;
 		rateLimitRecovery.observeTerminal(d);
 		if (ws.readyState === ws.OPEN) ws.send(d);
 	});
-	exec.pty.onExit(() => ws.close());
-	ws.on("message", (raw) => {
-		const s = raw.toString();
+	exec.pty.onExit((event) => {
+		if (ws.readyState !== ws.OPEN) return;
+		if (processRecoveryExhausted) ws.close(4408, "retry-exhausted");
+		else ws.close(1000, event.exitCode === 0 ? "process-ended" : "process-failed");
+	});
+	const handleSocketMessage = (s: string) => {
+		if (!ownsConnectionClaim()) return;
 		if (s.startsWith("{")) {
 			try {
 				const m = JSON.parse(s);
@@ -661,66 +962,212 @@ wss.on("connection", async (ws, req) => {
 			supervisor.cancelCurrent("用户按 Esc 取消");
 		}
 		exec.pty.write(s);
-	});
+	};
 
 	const watch = new SessionWatch(exec.sessionDir);
 	const supervisor = new runtime.Supervisor({ workdir: cwd, testCmd: process.env.TEST_CMD || "", provider: PROVIDER, scopeId: exec.sessionId });
+	stopSupervisorAndWait = () => supervisor.stopAndWait();
+	waitSupervisorFullyStopped = () => supervisor.whenFullyStopped();
 	const supervisorHistory = new SupervisorHistoryWriter(cwd, exec.sessionId);
 	// live 模式的历史：一个 pi session 就是一场对话，只维护一条记录。
 	const oldSession = projectHistory(cwd).entries.find((e) => e.session === exec.sessionId);
 	let sessionGoal = oldSession?.goal ?? "新会话"; // 新建后立即可从历史切回；首条用户消息再替换成稳定标题
 	let placeholderGoal = !oldSession;
 	let sessionStatus: "●" | "✅" | "⚠" | "○" = oldSession?.status === "done" ? "✅" : oldSession?.status === "blocked" ? "⚠" : "○";
+	let executionFailureSettled = false;
 	const setSessionStatus = (status: "●" | "✅" | "⚠" | "○", note: string) => {
+		if (!ownsConnectionClaim()) return;
 		sessionStatus = status;
 		upsertSessionHistory(cwd, exec.sessionId, sessionGoal, status, note ? [note] : []);
 		broadcast({ kind: "history-changed", cwd });
 	};
+	settleSessionFailure = (reason) => {
+		if (executionFailureSettled) return;
+		executionFailureSettled = true;
+		broadcastRun({ kind: "log", level: "warn", text: `${reason}，已停止自动重试` });
+		setSessionStatus("⚠", reason);
+	};
 	if (placeholderGoal) setSessionStatus("●", "等待输入…");
+	else if (initialTurnInFlight) setSessionStatus("●", "连接中断后正在从原会话续跑…");
+	else if (inheritedSupervisorReview) setSessionStatus("●", "连接中断后正在恢复监督验收…");
+
+	let supervisorReady = false;
+	let supervisorReviewRunning = false;
+	const runPendingSupervisorReview = () => {
+		if (!supervisorReady || supervisorReviewRunning || !pendingSupervisorReview || socketClosed || !ownsConnectionClaim()) return;
+		const text = pendingSupervisorReview;
+		const generation = supervisorReviewGeneration;
+		supervisorReviewRunning = true;
+		void supervisor.review(text).then(() => {
+			if (generation === supervisorReviewGeneration && pendingSupervisorReview === text) pendingSupervisorReview = undefined;
+		}).catch((error) => {
+			broadcastRun({ kind: "log", level: "warn", text: `监督验收调度失败：${String(error).slice(0, 160)}` });
+		}).finally(() => {
+			supervisorReviewRunning = false;
+			if (pendingSupervisorReview && generation !== supervisorReviewGeneration) runPendingSupervisorReview();
+		});
+	};
+	const queueSupervisorReview = (text: string) => {
+		pendingSupervisorReview = text;
+		supervisorReviewGeneration++;
+		runPendingSupervisorReview();
+	};
+	supervisor.on("initializing", () => {
+		if (!ownsConnectionClaim()) return;
+		supervisorReady = false;
+	});
+	supervisor.on("ready", () => {
+		if (socketClosed || !ownsConnectionClaim()) return;
+		supervisorReady = true;
+		runPendingSupervisorReview();
+	});
 	supervisor.on("ui", (e) => {
+		if (!ownsConnectionClaim()) return;
 		supervisorHistory.append(e);
 		broadcastRun(e);
 		// 自动回灌：把监督的重做指令真打进执行端的真实 pi（此刻 pi 刚结束一轮、处于空闲提示符，可提交新一轮）
 		if (e.kind === "drive" && exec.pty) {
 			exec.pty.write(`${e.text}\r`);
+			// 指令已交给 PTY（若进程正恢复则留在可转移 pendingInput）；无需再重复整轮验收。
+			pendingSupervisorReview = undefined;
 		}
 		if (e.kind === "objective") {
+			pendingSupervisorReview = undefined;
 			setSessionStatus(e.status === "reached" ? "✅" : "⚠", e.status === "reached" ? "监督验过，放行" : (e.reason || "监督已暂停，任务进度已保留"));
 		}
 	});
-	void supervisor.start().catch((error) => {
-		broadcastRun({ kind: "log", level: "warn", text: `监督初始化失败，执行端仍可使用：${String(error).slice(0, 180)}` });
+	void startSupervisorWithRetry(() => supervisor.start(), {
+		signal: supervisorStartupAbort.signal,
+		onWait: (delayMs, retry, error) => broadcastRun({
+			kind: "log",
+			level: "warn",
+			text: `监督初始化暂时失败：${error.message.slice(0, 120)}。${Math.ceil(delayMs / 1000)} 秒后重试（第 ${retry}/${MAX_AGENT_RETRIES} 次）`,
+		}),
+	}).then((result) => {
+		if (socketClosed || !ownsConnectionClaim()) return;
+		// 可用性只认 Supervisor 发布当前 task session 时发出的 ready 事件；旧 start()
+		// 的迟到成功不能覆盖随后 task replacement 发出的 initializing 状态。
+		if (result.ok) return;
+		if (result.reason === "cancelled") return;
+		const reason = result.reason === "exhausted"
+			? `监督初始化连续 ${MAX_AGENT_RETRIES} 次重试仍失败：${result.error.message.slice(0, 160)}`
+			: result.reason === "unsafe_to_retry"
+				? "当前监督初始化未能安全终止，为避免叠加悬挂会话已停止"
+				: `监督初始化遇到不可重试错误：${result.error.message.slice(0, 160)}`;
+		broadcastRun({ kind: "log", level: "warn", text: `${reason}。执行端仍可继续使用` });
 	});
 
 	// 历史粒度是【session】，不是 user message。所有后续追问/反馈都归入同一场对话。
 	watch.on("user-task", (t) => {
+		if (!ownsConnectionClaim()) return;
 		if (isSupervisorDirective(t)) return; // 自动控制消息不是用户的新任务
 		rateLimitRecovery.reset();
+		retryFailureBudget.reset();
+		executionFailureSettled = false;
+		pendingSupervisorReview = undefined;
+		supervisorReviewGeneration++;
 		if (placeholderGoal) { sessionGoal = automaticSessionTitle(t) || "新会话"; placeholderGoal = false; }
 		setSessionStatus("●", oldSession ? "继续对话中…" : "进行中…");
 		supervisor.onUserTask(t);
 	});
 	watch.on("turn-end", (t) => {
+		if (!ownsConnectionClaim()) return;
 		rateLimitRecovery.reset();
+		retryFailureBudget.reset();
+		executionFailureSettled = false;
+		exec.markStable();
 		supervisor.noteExecutorTurnSettled();
-		void supervisor.review(t);
+		queueSupervisorReview(t);
 	});
-	watch.on("turn-cancelled", (reason) => supervisor.cancelCurrent(reason));
-	watch.start({ fromEnd: !!resumeSessionId });
-
-	ws.on("close", () => {
-		rateLimitRecovery.cancel();
-		if (runToken) activeRuns.delete(runToken);
-		if (sessionStatus === "●") setSessionStatus("○", "会话结束，这场对话尚未验完");
-		watch.stop();
-		supervisor.stop();
-		supervisorHistory.close();
-		try {
-			exec.pty.kill();
-		} catch {
-			/* already gone */
+	watch.on("turn-cancelled", (reason) => {
+		if (!ownsConnectionClaim()) return;
+		retryFailureBudget.reset();
+		exec.markStable();
+		pendingSupervisorReview = undefined;
+		supervisorReviewGeneration++;
+		supervisor.cancelCurrent(reason);
+	});
+	watch.on("turn-failed", (reason) => {
+		if (!ownsConnectionClaim()) return;
+		const classified = classifyRetryError(reason);
+		if (classified.retryable) {
+			if (!retryFailureBudget.noteFailure()) return;
+			// 新 WebSocket 中的 Pi 可能还认为自己有本地预算；主机累计到
+			// MAX_AGENT_RETRIES + 1 条 error 时必须立即中止。
+			exec.pty.write("\x1b");
+			exec.markStable();
+			settleSessionFailure(`执行端 ${MAX_AGENT_RETRIES} 次重试已用尽：${classified.message.slice(0, 160)}`);
+			return;
 		}
+		exec.markStable();
+		settleSessionFailure(`执行端遇到不可重试错误：${classified.message.slice(0, 160)}`);
 	});
+	watch.start({ fromEnd: !!resumeSessionId });
+	// 必须等 SessionWatch 已定位旧文件末尾再交付冷启动输入；否则续接会话的新 user
+	// message 可能先落盘，随后被 fromEnd 当成“旧历史”跳过，监督仍会漏掉这一轮。
+	socketMessageHandler = handleSocketMessage;
+	let reliableInputDrainRunning = false;
+	drainReliableInputs = () => {
+		if (reliableInputDrainRunning || socketClosed || !ownsConnectionClaim()) return;
+		reliableInputDrainRunning = true;
+		try {
+			for (const input of pendingRunInputs.pendingInputs(runToken, connectionId)) {
+				try {
+					handleSocketMessage(input.text);
+					pendingRunInputs.markDelivered(runToken, connectionId, input.clientInputId);
+				} catch {
+					// RecoveringPty 暂时不可写时保留该编号；下一帧或重连会从同一位置继续。
+					break;
+				}
+			}
+		} finally {
+			reliableInputDrainRunning = false;
+		}
+	};
+	const bufferedSocketMessages = earlySocketMessages;
+	earlySocketMessages = [];
+	earlySocketBytes = 0;
+	if (!socketClosed && ownsConnectionClaim()) {
+		drainReliableInputs();
+		for (const message of bufferedSocketMessages) {
+			handleSocketMessage(message);
+			pendingRunInputs.consume(runToken, connectionId, terminalInputFromSocketMessage(message));
+		}
+		// earlySocketMessages 与交接槽都只保留有限窗口；完整批次已按原顺序交给
+		// RecoveringPty 后按 owner 清空，避免超长粘贴的截断前缀残留并在下次重复。
+		pendingRunInputs.clear(runToken, connectionId);
+	}
+
+	let cleanupFinished = false;
+	cleanupRuntime = () => {
+		if (cleanupFinished) return;
+		cleanupFinished = true;
+		supervisorStartupAbort.abort();
+		rateLimitRecovery.cancel();
+		const ownsActiveRun = !!runToken && activeRuns.get(runToken)?.connectionId === connectionId;
+		const ownsClaim = ownsConnectionClaim();
+		if (ownsActiveRun) {
+			activeRuns.delete(runToken);
+			rememberInterruptedRun(runToken, {
+				cwd,
+				sessionId: exec.sessionId,
+				turnInFlight: exec.hasTurnInFlight(),
+				retryableFailures: retryFailureBudget.failures,
+				...(exec.pendingInput() ? { pendingInput: exec.pendingInput() } : {}),
+				...(pendingSupervisorReview ? { pendingSupervisorReview } : {}),
+			});
+		}
+		// 被新连接接管的旧 socket 没有资格覆盖新连接刚写入的“进行中”状态。
+		if (sessionStatus === "●" && (!runToken || (ownsActiveRun && ownsClaim))) setSessionStatus("○", "会话结束，这场对话尚未验完");
+		if (runToken && ownsClaim) runConnectionClaims.delete(runToken);
+		watch.stop();
+		supervisorReady = false;
+		supervisorHistory.close();
+		void beginTermination();
+	};
+	// close 可能发生在 runtime 建好与清理函数安装之间；补一次同步检查，确保
+	// 任何时序都只执行同一份幂等清理。
+	if (socketClosed) cleanupRuntime();
 });
 
 // 启动清僵尸：上次进程若崩在半路，会留下永远"进行中"的 ● 条目。开机把它们改成 ○（没验完）。

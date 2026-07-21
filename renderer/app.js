@@ -30,14 +30,14 @@ function closeThreadView(id) {
   frame.remove();
   if (wasActive) activateThreadView("main");
 }
-function requestThread(path, session = "") {
+function requestThread(path, session = "", { forceNew = false } = {}) {
   if (!path) return;
   if (embeddedThread) {
     parent.postMessage({ type: "open-thread", path, session }, location.origin);
     return;
   }
   // “新会话”若尚未输入过，就继续使用它。这样连续点新建不会留下空白会话。
-  if (!session) {
+  if (!session && !forceNew) {
     // 新 iframe 还没把 session id 回传时，同一路径只能有一个正在启动的空会话。
     const starting = [...document.querySelectorAll(".thread-frame")].find((frame) => frame.dataset.cwd === path && !frame.dataset.session);
     if (starting) return activateThreadView(starting.id);
@@ -49,7 +49,7 @@ function requestThread(path, session = "") {
     openingThreadByPath.set(path, opening);
     return;
   }
-  openThread(path, session);
+  openThread(path, session, forceNew);
 }
 async function reusableSession(path) {
   try {
@@ -58,7 +58,7 @@ async function reusableSession(path) {
   } catch {}
   return "";
 }
-function openThread(path, session = "") {
+function openThread(path, session = "", forceNew = false) {
   if (session && session === mainThreadSession) return activateThreadView("main");
   for (const frame of document.querySelectorAll(".thread-frame")) {
     if (session && frame.dataset.session === session && frame.dataset.cwd === path) return activateThreadView(frame.id);
@@ -66,7 +66,7 @@ function openThread(path, session = "") {
   const id = `threadFrame${++threadSeq}`;
   const frame = document.createElement("iframe");
   frame.id = id; frame.className = "thread-frame"; frame.dataset.cwd = path; frame.dataset.session = session;
-  frame.src = `/?embedded=1&cwd=${encodeURIComponent(path)}${session ? `&session=${encodeURIComponent(session)}` : ""}`;
+  frame.src = `/?embedded=1&cwd=${encodeURIComponent(path)}${session ? `&session=${encodeURIComponent(session)}` : ""}${forceNew ? "&new=1" : ""}`;
   $("threadFrames").appendChild(frame);
   activateThreadView(id);
 }
@@ -88,6 +88,12 @@ addEventListener("message", (event) => { if (event.data?.type === "thread-activa
 const supFeed = $("supFeed");
 let supMsg = null;
 let activeRunToken = "";
+// 右下角的活动态只消费已经到达浏览器的真实事件：不能因为任务尚未完成就假装在转。
+const GATE_ACTIVITY_TTL_MS = 4500;
+let latestGateState = null;
+let gateActivity = null;
+let gateActivityTimer = null;
+let restoringSupervisorHistory = false;
 function atBottom(el) { return el.scrollHeight - el.scrollTop - el.clientHeight < 60; }
 function add(node) { const stick = atBottom(supFeed); supFeed.appendChild(node); if (stick) supFeed.scrollTop = supFeed.scrollHeight; }
 function clearEmpty() { const e = supFeed.querySelector(".empty"); if (e) e.remove(); }
@@ -104,6 +110,40 @@ const TOOL_CN = {
 };
 const toolCN = (n) => TOOL_CN[n] || "调用扩展工具";
 
+function clearGateActivity() {
+  gateActivity = null;
+  clearTimeout(gateActivityTimer);
+  gateActivityTimer = null;
+  renderGate();
+}
+function noteGateActivity(kind) {
+  // 恢复历史不是新的执行证据；否则刚打开旧会话也会误亮转圈。
+  if (restoringSupervisorHistory) return;
+  gateActivity = { kind, until: Date.now() + GATE_ACTIVITY_TTL_MS };
+  clearTimeout(gateActivityTimer);
+  gateActivityTimer = setTimeout(() => {
+    gateActivity = null;
+    gateActivityTimer = null;
+    renderGate();
+  }, GATE_ACTIVITY_TTL_MS);
+  renderGate();
+}
+function renderGate() {
+  const s = latestGateState || {};
+  const gate = $("gate");
+  const gateText = $("gateText");
+  const pass = s.completed || s.lastTestPassed;
+  const active = !pass && gateActivity && gateActivity.until > Date.now();
+  gate.className = "gate" + (pass ? " pass" : active ? " active" : "");
+  gateText.textContent = s.completed ? "搞定" : s.lastTestPassed ? "测过了 ✓" : active
+    ? (gateActivity.kind === "checking" ? "正在核对" : "正在执行 · 有输出")
+    : "核对已静默";
+}
+function hasVisibleTerminalOutput(data) {
+  // 仅有光标移动/颜色控制符不算新输出，避免 TUI 的无意义重绘一直点亮状态。
+  return String(data || "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\r\n]/g, "").trim().length > 0;
+}
+
 function handle(e) {
   // SSE 是全局通道；旧会话关闭时迟到的监督事件不能污染刚创建的新会话。
   if (e.runToken && e.runToken !== activeRunToken) return;
@@ -112,11 +152,12 @@ function handle(e) {
       if (e.sub === "text") {
         const text = typeof e.text === "string" ? e.text : "";
         if (!text) break; // 空增量不能被 += 隐式转成 "null" / "undefined"
+        noteGateActivity("checking");
         (supMsg ||= el("msg")).textContent += text;
         if (atBottom(supFeed)) supFeed.scrollTop = supFeed.scrollHeight;
       }
-      else if (e.sub === "tool") { supMsg = null; el("act", toolCN(e.text)); }
-      else if (e.sub === "tool-result") { supMsg = null; el("act", toolCN(e.text) + " · 查过了"); }
+      else if (e.sub === "tool") { noteGateActivity("checking"); supMsg = null; el("act", toolCN(e.text)); }
+      else if (e.sub === "tool-result") { noteGateActivity("checking"); supMsg = null; el("act", toolCN(e.text) + " · 查过了"); }
       else if (e.sub === "turn") {
         supMsg = null; el("rule"); el("act", e.text);
         if ((e.text || "").startsWith("要做的：") && !embeddedThread) document.title = `${e.text.slice(4, 28)} · goal-mode-pi`;
@@ -126,7 +167,7 @@ function handle(e) {
     case "drive": { supMsg = null; el("rule"); const d = el("suggest"); d.innerHTML = `<b>${e.round === 0 ? "开工前先把方向对齐" : `让它照建议重做（第 ${e.round} 次）`}</b>`; break; }
     case "state": renderState(e.state); break;
     case "objective": $("life").textContent = e.status === "reached" ? "搞定，可以接着来" : "卡住了，等你看看"; renderState(e.state); el("rule"); break;
-    case "done": $("life").textContent = "停了"; renderState(e.state); break;
+    case "done": $("life").textContent = "停了"; clearGateActivity(); renderState(e.state); break;
     case "log":
       // 旧版会话历史里可能保存了“固定 4 轮后停手”。该机制已废弃，恢复历史时不能继续把它显示成当前规则。
       if (e.level === "warn" && !/已自动重做\s*4\s*轮仍未达标，停手等你介入/.test(e.text || "")) { supMsg = null; el("act", "⚠ " + (e.text || "")); }
@@ -136,7 +177,7 @@ function handle(e) {
     case "queue-item":
     case "queue-rate-limit":
     case "queue-needs-attention": onQueueChanged(e.queueId); break;
-    case "term": if (term) { term.write(e.data || ""); noteTermActivity(); } break;
+    case "term": if (term) { term.write(e.data || ""); if (hasVisibleTerminalOutput(e.data)) noteGateActivity("executing"); noteTermActivity(); } break;
     case "term-reset": if (term) term.reset(); break;
     case "loop": handleLoop(e); break;
     case "queue": renderQueue(e.items || []); break;
@@ -162,26 +203,33 @@ function renderQueue(items) {
   }
 }
 function renderState(s) {
+  latestGateState = s;
   const p = s.progress ?? 0;
   $("progress").textContent = p + "%";
   $("barfill").style.width = p + "%";
-  const gate = $("gate");
-  const pass = s.completed || s.lastTestPassed;
-  gate.className = "gate" + (pass ? " pass" : "");
-  gate.textContent = s.completed ? "搞定" : s.lastTestPassed ? "测过了 ✓" : "还在核对";
+  renderGate();
 }
 new EventSource("/events").onmessage = (m) => { try { handle(JSON.parse(m.data)); } catch {} };
 
-async function restoreSupervisorHistory(sessionId) {
-  if (!current || !sessionId) return;
+async function restoreSupervisorHistory(sessionId, runToken, expectedCwd) {
+  const stillCurrent = () => mode === "live" && activeRunToken === runToken && current === expectedCwd;
+  if (!expectedCwd || !sessionId || !stillCurrent()) return;
   try {
-    const r = await fetch(`/supervisor-history?cwd=${encodeURIComponent(current)}&id=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
-    if (!r.ok) return;
+    const r = await fetch(`/supervisor-history?cwd=${encodeURIComponent(expectedCwd)}&id=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+    if (!r.ok || !stillCurrent()) return;
     const history = await r.json();
+    if (!stillCurrent()) return;
     supFeed.innerHTML = "";
     supMsg = null;
     if (history.truncated) el("act", `监督历史较长，先显示最近 ${history.events.length} 条`);
-    for (const event of history.events || []) handle(event);
+    restoringSupervisorHistory = true;
+    try {
+      for (const event of history.events || []) {
+        if (!stillCurrent()) return;
+        handle(event);
+      }
+    } finally { restoringSupervisorHistory = false; }
+    if (!stillCurrent()) return;
     supMsg = null;
     el("rule");
     el("act", "监督记录已恢复 · 下面继续跟进");
@@ -497,7 +545,7 @@ function renderSidebar() {
   for (const p of projects) {
     const g = document.createElement("div");
     g.className = "pgroup";
-    // 项目名 = 分组标题，点开项目主页；pi 只在用户明确选择行动后启动。
+    // 项目名 = 分组标题，点开项目主页；右侧图标明确新建一场独立会话。
     const h = document.createElement("div");
     h.className = "pname" + (visibleCwd === p.path ? " sel" : "");
     h.title = p.path + "\n点击查看项目";
@@ -505,12 +553,19 @@ function renderSidebar() {
     nm.className = "pn-label";
     nm.textContent = p.name;
     nm.onclick = () => selectProject(p.path);
+    const fresh = document.createElement("button");
+    fresh.className = "pn-new";
+    fresh.type = "button";
+    fresh.title = "新建会话";
+    fresh.setAttribute("aria-label", `${p.name}：新建会话`);
+    fresh.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L9 17l-4 1 1-4Z"/></svg>';
+    fresh.onclick = (ev) => { ev.stopPropagation(); requestThread(p.path, "", { forceNew: true }); };
     const rm = document.createElement("span");
     rm.className = "pn-remove";
     rm.textContent = "×";
     rm.title = "从列表移除（不删项目文件）";
     rm.onclick = (ev) => { ev.stopPropagation(); removeProject(p.path); };
-    h.append(nm, rm);
+    h.append(nm, fresh, rm);
     g.appendChild(h);
     // 项目下嵌套历史
     const hist = p.history || [];
@@ -911,6 +966,9 @@ async function onAddProj() {
 
 // ============ 开跑 / 收工 ============
 function enterRun(lifeText) {
+  // 切换到新会话时，旧会话留下的最后一条输出不能让新会话误显示为运行中。
+  clearGateActivity();
+  latestGateState = null;
   $("home").hidden = true;
   $("runView").hidden = false;
   $("statusBar").hidden = false;
@@ -921,9 +979,17 @@ function enterRun(lifeText) {
   supFeed.innerHTML = "";
   supMsg = null;
 }
-function startLive(resumeSession) {
+function startLive(resumeSession, { forceNew = false } = {}) {
   if (!current) return;
   const sessId = typeof resumeSession === "string" ? resumeSession : ""; // 按钮 onclick 会传 MouseEvent，归一化
+  // 防住快速切换历史/重复点击造成的双连接。旧 onclose 先解绑，服务端仍会收到
+  // close 并按旧 generation 清理，但浏览器不会再为它安排重连。
+  if (ws) { try { ws.onclose = null; ws.close(); } catch {} ws = null; }
+  resetPendingTerminalInputs();
+  reconnectAttempts = 0;
+  clearTimeout(reconnectStableTimer);
+  reconnectStableTimer = null;
+  activeSessionId = sessId;
   mode = "live";
   activeRunToken = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
   enterRun(sessId ? "接着上次聊" : "把关中");
@@ -931,58 +997,163 @@ function startLive(resumeSession) {
   $("execLabel").textContent = "AI 在干活 · 你随时能插手";
   makeTerminal(!!sessId);
   const runToken = activeRunToken;
+  const runCwd = current;
   void (async () => {
-    if (sessId) await restoreSupervisorHistory(sessId);
+    if (sessId) await restoreSupervisorHistory(sessId, runToken, runCwd);
     if (mode !== "live" || activeRunToken !== runToken) return;
     if (sessId) $("life").textContent = "接着上次聊";
-    connectPty(sessId, runToken);
+    connectPty(sessId, runToken, forceNew);
     startThinkingTrace();
   })();
   // onData 只绑一次；断线期间的键入不再被静默吞掉——存起来，等重连成功再补发（否则表现为"能聚焦却打不了字"）
   term.onData(sendTerminalInput);
 }
-// 建立/重建 pty 连接。断线不再是"死终端"：会自动重连一次并把缓冲的键入补发，连不上就明确告诉用户。
-let pendingInput = "";
-let reconnectTried = false;
+// 建立/重建 pty 连接。传输层最多恢复 20 次；成功稳定一段时间后才清零预算，避免“刚连上又断”形成无限循环。
+const TERMINAL_INPUT_PROTOCOL = "goal-mode-pi-terminal-v1";
+const pendingInputFrames = new Map();
+let inputClientNonce = "";
+let nextClientInputSequence = 0;
+const MAX_PTY_RECONNECTS = 20;
+const MAX_RUN_INFO_RETRIES = 20;
+let reconnectAttempts = 0;
+let reconnectStableTimer = null;
 let activeSessionId = "";
-function sendTerminalInput(text) {
-  if (!text) return;
-  if (ws && ws.readyState === 1) ws.send(text);
-  else pendingInput += text; // 历史恢复/重连期间，键盘和拖入路径都不能丢
-}
-function connectPty(sessId, runToken) {
-  const dec = new TextDecoder();
-  ws = new WebSocket(`ws://${location.host}/pty?cwd=${encodeURIComponent(current)}&run=${encodeURIComponent(runToken)}${sessId ? `&session=${encodeURIComponent(sessId)}` : ""}`);
-  ws.binaryType = "arraybuffer";
-  ws.onmessage = (e) => { term && term.write(typeof e.data === "string" ? e.data : dec.decode(e.data)); noteTermActivity(); };
-  ws.onopen = async () => {
-    reconnectTried = false;
-    sendResize();
-    if (pendingInput) {
-      const queued = pendingInput;
-      try { ws.send(queued); pendingInput = ""; } catch {} // 发送失败就保留，等重连再补，文件路径也不能丢
-    }
-    try { term && term.focus(); } catch {}
+const waitForRunInfo = (delayMs) => new Promise((resolve) => setTimeout(resolve, delayMs));
+async function resolveActiveRunSession(runToken, socket) {
+  // WebSocket 握手会早于后端 Pi/session 初始化完成；/run/info 的 404 表示“还没
+  // 准备好”，不是“没有这场会话”。首次查询之外再轮询 20 次。
+  for (let retry = 0; retry <= MAX_RUN_INFO_RETRIES; retry++) {
+    if (mode !== "live" || runToken !== activeRunToken || ws !== socket || socket.readyState !== 1) return false;
     try {
       const r = await fetch(`/run/info?run=${encodeURIComponent(runToken)}`, { cache: "no-store" });
-      if (r.ok && runToken === activeRunToken) {
-        activeSessionId = (await r.json()).sessionId || "";
-        if (activeSessionId) {
-          if (embeddedThread) parent.postMessage({ type: "thread-session", session: activeSessionId }, location.origin);
-          else { mainThreadSession = activeSessionId; renderSidebar(); }
-        }
+      if (r.ok) {
+        const sessionId = (await r.json()).sessionId || "";
+        if (!sessionId || mode !== "live" || runToken !== activeRunToken || ws !== socket) return false;
+        activeSessionId = sessionId;
+        if (embeddedThread) parent.postMessage({ type: "thread-session", session: activeSessionId }, location.origin);
+        else { mainThreadSession = activeSessionId; renderSidebar(); }
+        return true;
       }
     } catch {}
+    if (retry < MAX_RUN_INFO_RETRIES) await waitForRunInfo(Math.min(2000, 100 * 2 ** retry));
+  }
+  return false;
+}
+function resetPendingTerminalInputs() {
+  pendingInputFrames.clear();
+  inputClientNonce = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  nextClientInputSequence = 0;
+}
+function sendPendingInputFrame(socket, frame) {
+  if (!socket || socket.readyState !== 1) return false;
+  try {
+    socket.send(JSON.stringify({
+      protocol: TERMINAL_INPUT_PROTOCOL,
+      type: "input",
+      clientInputId: frame.clientInputId,
+      data: frame.data,
+    }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+function flushPendingTerminalInputs(socket) {
+  for (const frame of pendingInputFrames.values()) {
+    if (!sendPendingInputFrame(socket, frame)) break;
+  }
+}
+function sendTerminalInput(text) {
+  if (!text) return;
+  const clientInputId = `${inputClientNonce}-${++nextClientInputSequence}`;
+  const frame = { clientInputId, data: text, nackShown: false };
+  pendingInputFrames.set(clientInputId, frame);
+  // send() 成功不等于服务端已收到；只有 input-ack 才会从 pendingInputFrames 删除。
+  sendPendingInputFrame(ws, frame);
+}
+function handleTerminalInputControl(data) {
+  if (typeof data !== "string" || !data.startsWith("{")) return false;
+  try {
+    const message = JSON.parse(data);
+    if (message.protocol !== TERMINAL_INPUT_PROTOCOL || typeof message.clientInputId !== "string") return false;
+    if (message.type === "input-ack") {
+      pendingInputFrames.delete(message.clientInputId);
+      return true;
+    }
+    if (message.type === "input-nack") {
+      const frame = pendingInputFrames.get(message.clientInputId);
+      if (frame && !frame.nackShown) {
+        frame.nackShown = true;
+        try { term && term.write("\r\n\x1b[31m[这段输入尚未被安全接收，已保留并会在重连后继续发送。]\x1b[0m\r\n"); } catch {}
+      }
+      return true;
+    }
+  } catch {}
+  return false;
+}
+function connectPty(sessId, runToken, forceNew = false) {
+  const dec = new TextDecoder();
+  const socket = new WebSocket(`ws://${location.host}/pty?cwd=${encodeURIComponent(current)}&run=${encodeURIComponent(runToken)}${sessId ? `&session=${encodeURIComponent(sessId)}` : ""}${forceNew && !sessId ? "&new=1" : ""}`);
+  let socketStableTimer = null;
+  ws = socket;
+  socket.binaryType = "arraybuffer";
+  socket.onmessage = (e) => {
+    if (ws !== socket || runToken !== activeRunToken) return;
+    if (handleTerminalInputControl(e.data)) return;
+    const output = typeof e.data === "string" ? e.data : dec.decode(e.data);
+    term && term.write(output);
+    if (hasVisibleTerminalOutput(output)) noteGateActivity("executing");
+    noteTermActivity();
   };
-  ws.onclose = () => {
+  socket.onopen = async () => {
+    if (ws !== socket || mode !== "live" || runToken !== activeRunToken) {
+      try { socket.close(); } catch {}
+      return;
+    }
+    sendResize();
+    // 重连时原编号补发；服务端按 runToken + clientInputId 去重，不会重复写入 PTY。
+    flushPendingTerminalInputs(socket);
+    try { term && term.focus(); } catch {}
+    const ready = await resolveActiveRunSession(runToken, socket);
+    if (!ready) {
+      if (ws === socket && mode === "live" && runToken === activeRunToken && socket.readyState === 1) {
+        try { socket.close(1013, "run-not-ready"); } catch {}
+      }
+      return;
+    }
+    // TCP/WS open 不代表应用可用；只有后端已登记真实 session 后才开始稳定窗口。
+    clearTimeout(reconnectStableTimer);
+    socketStableTimer = setTimeout(() => {
+      if (ws === socket && mode === "live" && runToken === activeRunToken) reconnectAttempts = 0;
+    }, 10_000);
+    reconnectStableTimer = socketStableTimer;
+  };
+  socket.onclose = (event) => {
+    if (ws !== socket) return; // 迟到的旧 socket 关闭事件不能再创建一条竞争连接
+    clearTimeout(socketStableTimer);
+    if (reconnectStableTimer === socketStableTimer) reconnectStableTimer = null;
     if (mode !== "live") return; // 用户主动结束，正常
-    // pty 意外断开（后端连接初始化失败/pi 退出）→ 自动重连一次，避免"能聚焦却打不了字"的死终端
-    if (!reconnectTried) {
-      reconnectTried = true;
-      try { term && term.write("\r\n\x1b[33m[连接断开，正在重连…]\x1b[0m\r\n"); } catch {}
-      setTimeout(() => mode === "live" && runToken === activeRunToken && connectPty(sessId, runToken), 600);
+    if (event.code === 4408) {
+      try { term && term.write(`\r\n\x1b[31m[执行进程已用尽 ${MAX_PTY_RECONNECTS} 次恢复，已停止自动重连。可从历史中手动续接。]\x1b[0m\r\n`); } catch {}
+      return;
+    }
+    if (event.code === 4409) {
+      try { term && term.write("\r\n\x1b[33m[这条连接已被新连接接管。]\x1b[0m\r\n"); } catch {}
+      return;
+    }
+    if (event.code === 1000) {
+      try { term && term.write("\r\n\x1b[33m[执行进程已结束，不再自动重启。]\x1b[0m\r\n"); } catch {}
+      return;
+    }
+    // 优先续接后端实际创建的 session；初次进入时 sessId 为空，不能因此在重连时丢掉上下文。
+    if (reconnectAttempts < MAX_PTY_RECONNECTS) {
+      const attempt = ++reconnectAttempts;
+      const delayMs = Math.min(8_000, 600 * 2 ** (attempt - 1));
+      const resumeId = activeSessionId || sessId;
+      try { term && term.write(`\r\n\x1b[33m[连接断开，${Math.ceil(delayMs / 1000)} 秒后重连（${attempt}/${MAX_PTY_RECONNECTS}）…]\x1b[0m\r\n`); } catch {}
+      setTimeout(() => mode === "live" && runToken === activeRunToken && connectPty(resumeId, runToken, forceNew && !resumeId), delayMs);
     } else {
-      try { term && term.write("\r\n\x1b[31m[连接没接上。点顶部\"结束，回项目\"再重进一次，或重启应用。]\x1b[0m\r\n"); } catch {}
+      try { term && term.write(`\r\n\x1b[31m[连续 ${MAX_PTY_RECONNECTS} 次都没接上，已停止自动重连。点顶部\"结束，回项目\"后可从历史续接。]\x1b[0m\r\n`); } catch {}
     }
   };
 }
@@ -1012,7 +1183,7 @@ function stopRun() {
   clearInterval(thinkingTimer); thinkingTimer = null; thinkingSeen = "";
   thinkingEpoch++; snapshotSince = 0;
   $("contextUsage").textContent = "";
-  pendingInput = ""; reconnectTried = false;
+  resetPendingTerminalInputs(); reconnectAttempts = 0; clearTimeout(reconnectStableTimer); reconnectStableTimer = null;
   booting = false; clearTimeout(bootTimer); clearTimeout(bootHardTimer);
   $("termBoot").hidden = true; $("termBoot").classList.remove("fading");
   $("term").hidden = true; $("term").innerHTML = "";
@@ -1075,7 +1246,6 @@ function cycleTheme() {
   applyTheme(next);
 }
 $("themeBtn").onclick = cycleTheme;
-$("newThreadBtn").onclick = () => requestThread(threadCwd() || current);
 applyTheme(localStorage.getItem("gm.theme") || "auto");
 
 $("addProj").onclick = onAddProj;
@@ -1099,7 +1269,7 @@ $("rechoose").onclick = () => activeThreadView === "main" ? endRun() : closeThre
   if (window.gmapi) document.body.classList.add("electron");
   await loadProjects();
   const launch = launchParams;
-  const launchCwd = launch.get("cwd"), launchSession = launch.get("session");
+  const launchCwd = launch.get("cwd"), launchSession = launch.get("session"), freshSession = launch.get("new") === "1";
   if (launchCwd && launchSession && projects.some((p) => p.path === launchCwd)) {
     if (!embeddedThread) history.replaceState(null, "", "/");
     current = launchCwd;
@@ -1113,7 +1283,7 @@ $("rechoose").onclick = () => activeThreadView === "main" ? endRun() : closeThre
     current = launchCwd;
     localStorage.setItem("gm.proj", launchCwd);
     renderSidebar();
-    startLive();
+    startLive(undefined, { forceNew: freshSession });
     return;
   }
   const last = localStorage.getItem("gm.proj");

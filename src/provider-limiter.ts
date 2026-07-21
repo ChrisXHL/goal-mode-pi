@@ -70,7 +70,11 @@ export class ProviderLimiter {
 		this.effectiveConcurrency = 1;
 		const base = Math.min(600_000, 30_000 * 2 ** Math.min(5, this.rateLimitCount - 1));
 		const jittered = Math.max(1_000, Math.floor(base * (0.5 + this.random() * 0.5)));
-		this.cooldownUntil = Math.max(this.cooldownUntil, now + Math.max(retryAfterMs ?? 0, jittered));
+		// 异常或恶意的 Retry-After 不能把整个持久队列冻结数天；与统一限流策略一样封顶 10 分钟。
+		const boundedRetryAfter = Number.isFinite(retryAfterMs)
+			? Math.max(0, Math.min(600_000, Math.floor(retryAfterMs!)))
+			: 0;
+		this.cooldownUntil = Math.max(this.cooldownUntil, now + Math.max(boundedRetryAfter, jittered));
 		return this.cooldownUntil;
 	}
 
@@ -107,4 +111,3 @@ export function sharedProviderLimiter(key: string, configuredConcurrency = 1): P
 export function clearSharedProviderLimiters(): void {
 	limiters.clear();
 }
-

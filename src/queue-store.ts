@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
+import { MAX_AGENT_RETRIES } from "./retry-policy.ts";
 import {
 	QUEUE_SCHEMA_VERSION,
 	type QueueAttemptPatch,
@@ -49,7 +50,7 @@ const QUEUE_TRANSITIONS: Record<QueueState, ReadonlySet<QueueState>> = {
 
 const ITEM_TRANSITIONS: Record<QueueItemStatus, ReadonlySet<QueueItemStatus>> = {
 	pending: new Set(["leased", "cancelled", "waived"]),
-	leased: new Set(["running", "pending", "retry_wait", "cancelled"]),
+	leased: new Set(["running", "reviewing", "pending", "retry_wait", "cancelled"]),
 	running: new Set(["validating", "retry_wait", "blocked", "cancelled"]),
 	validating: new Set(["reviewing", "verified", "retry_wait", "blocked", "cancelled"]),
 	reviewing: new Set(["running", "verified", "retry_wait", "blocked", "cancelled"]),
@@ -205,13 +206,17 @@ function normalizeContract(queueId: string, spec: QueueContractSpec, now: string
 		instructions: skill.instructions,
 		sha256: skill.sha256 || sha256(skill.instructions),
 	}));
+	const requestedRetries = Number(spec.maxTransientRetries ?? MAX_AGENT_RETRIES);
+	const maxTransientRetries = Number.isFinite(requestedRetries)
+		? Math.max(0, Math.min(MAX_AGENT_RETRIES, Math.floor(requestedRetries)))
+		: MAX_AGENT_RETRIES;
 	const unsigned = {
 		queueId,
 		version: 1,
 		createdAt: now,
 		...spec,
 		maxSemanticRedos: Math.max(0, Math.floor(Number(spec.maxSemanticRedos) || 0)),
-		maxTransientRetries: Math.max(0, Math.floor(Number(spec.maxTransientRetries) || 0)),
+		maxTransientRetries,
 		itemTimeoutMs: Math.max(0, Math.floor(Number(spec.itemTimeoutMs) || 0)),
 		skills,
 	};
@@ -287,6 +292,8 @@ export class QueueStore {
 				inputDigest: sha256(input.payload),
 				status: "pending",
 				attempts: [],
+				idempotencyGeneration: 0,
+				reviewRecoveryCount: 0,
 				version: 0,
 			};
 		});
@@ -424,6 +431,46 @@ export class QueueStore {
 		});
 	}
 
+	/**
+	 * 在同一持久化串行区内线性化“复核通过”和“取消队列”。
+	 * 取消事件若已先落盘，晚到 reviewer 不能再把 Item 标成 verified。
+	 */
+	completeReviewedItem(itemId: string, attemptId: string, endedAt: string): Promise<QueueItem | undefined> {
+		assertSafeId(itemId, "itemId");
+		assertSafeId(attemptId, "attemptId");
+		return this.enqueue(() => {
+			let current = this.requireSnapshot();
+			let item = current.items.find((entry) => entry.id === itemId);
+			if (current.state === "cancelling" || !item || item.status !== "reviewing" || item.pendingReviewAttemptId !== attemptId) return undefined;
+			this.commitSync({
+				seq: current.seq + 1,
+				at: endedAt,
+				type: "attempt-patched",
+				itemId,
+				attemptId,
+				patch: { status: "verified", endedAt },
+			});
+			current = this.requireSnapshot();
+			item = current.items.find((entry) => entry.id === itemId)!;
+			return this.commitSync({
+				seq: current.seq + 1,
+				at: endedAt,
+				type: "item-patched",
+				itemId,
+				expectedVersion: item.version,
+				patch: {
+					status: "verified",
+					leaseOwner: undefined,
+					leaseUntil: undefined,
+					nextAttemptAt: undefined,
+					lastError: undefined,
+					pendingReviewAttemptId: undefined,
+					reviewRecoveryCount: 0,
+				},
+			}).items.find((entry) => entry.id === itemId);
+		});
+	}
+
 	claimNext(owner: string, leaseMs: number, now = Date.now()): Promise<QueueItem | undefined> {
 		assertSafeId(owner, "workerId");
 		return this.enqueue(() => {
@@ -479,12 +526,50 @@ export class QueueStore {
 	private recoverActive(force: boolean, now: number): Promise<number> {
 		return this.enqueue(() => {
 			let count = 0;
+			const maxRetries = this.getContract().maxTransientRetries;
 			for (const itemId of this.requireSnapshot().items
 				.filter((item) => ACTIVE_ITEM_STATES.has(item.status) && (force || !item.leaseUntil || Date.parse(item.leaseUntil) <= now))
 				.map((item) => item.id)) {
-				const current = this.requireSnapshot();
-				const item = current.items.find((entry) => entry.id === itemId)!;
+				let current = this.requireSnapshot();
+				let item = current.items.find((entry) => entry.id === itemId)!;
 				const at = new Date(now).toISOString();
+				const activeAttempt = item.attempts.find((attempt) => attempt.id === item.activeAttemptId);
+				const pendingReviewAttemptId = item.pendingReviewAttemptId || (
+					item.status === "reviewing" && activeAttempt?.resultRef && activeAttempt.validationRef ? activeAttempt.id : undefined
+				);
+				const interruptedAttempt = pendingReviewAttemptId
+					? item.attempts.find((attempt) => attempt.id === pendingReviewAttemptId)
+					: activeAttempt;
+				const completedReviewRecoveries = Number.isFinite(item.reviewRecoveryCount)
+					? Math.max(0, Math.floor(item.reviewRecoveryCount ?? 0))
+					: 0;
+				const nextReviewRecoveryCount = pendingReviewAttemptId ? completedReviewRecoveries + 1 : completedReviewRecoveries;
+				const crashError = {
+					category: "worker_crash" as const,
+					message: pendingReviewAttemptId ? "监督复核进程中断，保留 worker 结果等待安全恢复" : "worker 租约过期，等待安全重试",
+					retryable: true,
+					occurredAt: at,
+				};
+				if (interruptedAttempt && ["running", "validating", "reviewing"].includes(interruptedAttempt.status)) {
+					this.commitSync({
+						seq: current.seq + 1,
+						at,
+						type: "attempt-patched",
+						itemId,
+						attemptId: interruptedAttempt.id,
+						patch: { status: "failed", endedAt: at, error: crashError },
+					});
+					current = this.requireSnapshot();
+					item = current.items.find((entry) => entry.id === itemId)!;
+				}
+				const attemptsInBudget = item.attempts.length - (item.retryBudgetStartAttempt ?? 0);
+				const canRetry = pendingReviewAttemptId ? nextReviewRecoveryCount <= maxRetries : attemptsInBudget <= maxRetries;
+				const settledCrashError = canRetry ? crashError : {
+					...crashError,
+					message: pendingReviewAttemptId
+						? `监督复核连续中断：首次复核和 ${maxRetries} 次自动恢复已全部失败，worker 结果已保留`
+						: `worker 在第 ${attemptsInBudget} 次尝试中断，${maxRetries} 次自动重试已用尽`,
+				};
 				const event: QueueEvent = {
 					seq: current.seq + 1,
 					at,
@@ -492,11 +577,13 @@ export class QueueStore {
 					itemId,
 					expectedVersion: item.version,
 					patch: {
-						status: "retry_wait",
+						status: canRetry ? "retry_wait" : "blocked",
 						leaseOwner: undefined,
 						leaseUntil: undefined,
-						nextAttemptAt: at,
-						lastError: { category: "worker_crash", message: "worker 租约过期，等待安全重试", retryable: true, occurredAt: at },
+						nextAttemptAt: canRetry ? at : undefined,
+						lastError: settledCrashError,
+						...(pendingReviewAttemptId ? { pendingReviewAttemptId } : {}),
+						...(pendingReviewAttemptId ? { reviewRecoveryCount: nextReviewRecoveryCount } : {}),
 					},
 				};
 				this.commitSync(event);
@@ -512,6 +599,17 @@ export class QueueStore {
 		const relative = join("items", itemId, "attempts", attemptId, `${name}.json`);
 		atomicWriteJson(join(this.dir, relative), value);
 		return relative;
+	}
+
+	readAttemptArtifact<T = unknown>(itemId: string, attemptId: string, name: "result" | "validation" | "review"): T {
+		assertSafeId(itemId, "itemId");
+		assertSafeId(attemptId, "attemptId");
+		const item = this.requireSnapshot().items.find((entry) => entry.id === itemId);
+		const attempt = item?.attempts.find((entry) => entry.id === attemptId);
+		if (!item || !attempt) throw new Error(`找不到 Attempt：${itemId}/${attemptId}`);
+		const ref = name === "result" ? attempt.resultRef : name === "validation" ? attempt.validationRef : attempt.reviewRef;
+		if (!ref) throw new Error(`Attempt ${attemptId} 缺少 ${name} 产物`);
+		return JSON.parse(readFileSync(join(this.dir, ref), "utf8")) as T;
 	}
 
 	/** 测试和明确删除草稿时使用；运行中的队列不应调用。 */

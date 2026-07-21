@@ -35,6 +35,7 @@ await supervisor.drainPendingWork();
 assert.equal(prompts.length, 1);
 assert.match(prompts[0], /实现一个可靠的导入功能/);
 assert.match(prompts[0], /还要覆盖重复记录和空输入/);
+assert.match(prompts[0], /总目标锚点/, "每轮监督提示必须重新注入不可遗忘的最终目标锚点");
 
 const versionBeforeStatus = supervisor.state.contractVersion;
 supervisor.onUserTask("当前任务完成了吗?");

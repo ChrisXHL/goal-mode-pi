@@ -20,5 +20,8 @@ for (let i = 0; i < 10; i++) {
   limiter.noteSuccess();
 }
 assert.equal(limiter.getSnapshot().effectiveConcurrency, 2, "连续成功后只能缓慢增加 1");
-console.log("✅ ProviderLimiter：429 共享冷却、降并发和 AIMD 恢复通过");
 
+const capped = new ProviderLimiter("provider:capped", { configuredConcurrency: 1, now: () => now, random: () => 1 });
+assert.equal(capped.tryAcquire(), true);
+assert.equal(capped.noteRateLimit(86_400_000), now + 600_000, "异常超大的 Retry-After 必须封顶，不能冻结队列数天");
+console.log("✅ ProviderLimiter：429 共享冷却、降并发和 AIMD 恢复通过");

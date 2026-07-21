@@ -1,4 +1,5 @@
 import type { QueueContract, QueueRunResult } from "./queue-types.ts";
+import { classifyRetryError } from "./retry-policy.ts";
 
 export interface QueueValidationCheck {
 	id: string;
@@ -57,7 +58,7 @@ function shapeErrors(result: QueueRunResult): string[] {
 export function validateQueueRunResult(
 	result: QueueRunResult,
 	contract: QueueContract,
-	expected: { itemId: string; attemptId: string; inputDigest: string },
+	expected: { itemId: string; attemptId: string; inputDigest: string; idempotencyKey: string },
 ): QueueValidationReport {
 	const errors = shapeErrors(result);
 	const warnings: string[] = [];
@@ -70,6 +71,18 @@ export function validateQueueRunResult(
 	check("identity", result.itemId === expected.itemId && result.attemptId === expected.attemptId, "Item 或 Attempt 身份不匹配");
 	check("contract-hash", result.contractHash === contract.hash, "contractHash 不匹配");
 	check("input-digest", result.inputDigest === expected.inputDigest, "inputDigest 不匹配");
+	// 重试无法判断某个业务字段落在本地还是外部系统；只要报告了实际变更，就必须
+	// 回传本轮稳定幂等键。合同可以额外要求 read-after-write，但不能关闭幂等保护。
+	const requiresWriteback = result.changes.length > 0;
+	if (result.writeback || requiresWriteback) {
+		check(
+			"idempotency-key",
+			result.writeback?.idempotencyKey === expected.idempotencyKey,
+			requiresWriteback && !result.writeback
+				? "有数据变更但缺少 writeback 幂等凭据"
+				: "writeback idempotencyKey 与本轮指定值不匹配",
+		);
+	}
 
 	const usedSkills = new Map(Array.isArray(result.skillUsage) ? result.skillUsage.map((skill) => [skill.name, skill.sha256]) : []);
 	for (const skill of contract.skills) check(`skill:${skill.name}`, usedSkills.get(skill.name) === skill.sha256, `Skill ${skill.name} 的哈希缺失或不匹配`);
@@ -99,13 +112,24 @@ export function validateQueueRunResult(
 	return { passed, needsSemanticReview, errors: [...new Set(errors)], warnings, checks };
 }
 
-export function classifyQueueError(error: unknown): { category: "rate_limit" | "auth" | "transient" | "validation" | "cancelled" | "unknown"; retryable: boolean; requestId?: string; message: string } {
-	const message = error instanceof Error ? error.message : String(error);
-	const requestId = /request\s*id\s*[:：]\s*([\w-]+)/i.exec(message)?.[1];
-	if (/\b429\b|requests are too frequent|rate.?limit/i.test(message)) return { category: "rate_limit", retryable: true, requestId, message };
-	if (/\b401\b|\b403\b|unauthori[sz]ed|forbidden|invalid api key/i.test(message)) return { category: "auth", retryable: false, requestId, message };
-	if (/abort|cancel|取消|中止/i.test(message)) return { category: "cancelled", retryable: true, requestId, message };
-	if (/queue_result|schema|digest|hash|validation|验证|解析/i.test(message)) return { category: "validation", retryable: false, requestId, message };
-	if (/timeout|timed out|econn|socket|network|temporar|\b5\d\d\b/i.test(message)) return { category: "transient", retryable: true, requestId, message };
-	return { category: "unknown", retryable: false, requestId, message };
+export function classifyQueueError(error: unknown): { category: "rate_limit" | "auth" | "transient" | "validation" | "cancelled" | "unknown"; retryable: boolean; requestId?: string; retryAfterMs?: number; message: string } {
+	const classified = classifyRetryError(error);
+	const category = classified.category === "rate_limit"
+		? "rate_limit"
+		: classified.category === "transient"
+			? "transient"
+			: classified.category === "cancelled"
+				? "cancelled"
+				: classified.category === "auth"
+					? "auth"
+					: classified.category === "validation"
+						? "validation"
+						: "unknown";
+	return {
+		category,
+		retryable: classified.retryable,
+		...(classified.requestId ? { requestId: classified.requestId } : {}),
+		...(classified.retryAfterMs == null ? {} : { retryAfterMs: classified.retryAfterMs }),
+		message: classified.message,
+	};
 }

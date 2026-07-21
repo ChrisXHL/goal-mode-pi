@@ -64,9 +64,6 @@
   #themeBtn { -webkit-app-region: no-drag; background: transparent; border: 1px solid var(--line); color: var(--t3);
               border-radius: var(--pill); width: 30px; height: 26px; font-size: 14px; line-height: 1; padding: 0; }
   #themeBtn:hover { color: var(--t1); border-color: var(--t3); background: var(--raised); }
-  #newThreadBtn { -webkit-app-region: no-drag; background: transparent; color: var(--t2); border: 1px solid var(--line);
-                  border-radius: var(--pill); padding: 5px 12px; font-size: 12px; }
-  #newThreadBtn:hover { color: var(--t1); border-color: var(--t3); background: var(--raised); }
   .thread-frames { flex: 1; min-width: 0; min-height: 0; display: none; }
   .thread-frames.active { display: block; }
   .thread-frame { width: 100%; height: 100%; border: 0; background: var(--bg); display: none; }
@@ -93,8 +90,12 @@
   .pname:hover { background: var(--raised); }
   .pname.sel { background: var(--raised); border-color: var(--line); }
   .pn-label { flex: 1; min-width: 0; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pn-new, .pn-remove { flex: none; width: 22px; height: 22px; display: grid; place-items: center; background: transparent; border: 0; border-radius: 5px; padding: 0; opacity: 0; }
+  .pn-new { color: var(--t3); cursor: pointer; }
+  .pname:hover .pn-new, .pname:hover .pn-remove, .pname:focus-within .pn-new, .pname:focus-within .pn-remove { opacity: 1; }
+  .pn-new:hover, .pn-new:focus-visible { color: var(--t1); background: var(--input); outline: none; }
+  .pn-new svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .pn-remove { flex: none; color: var(--t4); font-size: 15px; line-height: 1; cursor: pointer; opacity: 0; padding: 0 2px; }
-  .pname:hover .pn-remove { opacity: 1; }
   .pn-remove:hover { color: var(--t1); }
   .hrow { display: flex; align-items: baseline; gap: 8px; padding: 5px 10px 5px 20px; border-radius: var(--r1); cursor: pointer; }
   .hrow:hover { background: var(--raised); }
@@ -253,8 +254,13 @@
   .bar > i { display: block; height: 100%; width: 0; background: var(--t2); border-radius: 999px; transition: width .5s ease; }
   #progress { color: var(--t2); font-variant-numeric: tabular-nums; }
   #contextUsage { color: var(--t4); font-family: var(--mono); font-size: 11px; }
-  .gate { margin-left: auto; color: var(--t3); font-size: 12px; }
+  .gate { margin-left: auto; color: var(--t3); font-size: 12px; display: inline-flex; align-items: center; gap: 6px; }
+  .gate-spinner { display: none; width: 10px; height: 10px; box-sizing: border-box; border: 1.5px solid color-mix(in srgb, var(--t2) 28%, transparent); border-top-color: var(--t2); border-radius: 50%; animation: gate-spin .72s linear infinite; }
+  .gate.active { color: var(--t2); }
+  .gate.active .gate-spinner { display: inline-block; }
   .gate.pass { background: var(--t1); color: var(--bg); padding: 4px 11px; border-radius: 999px; font-weight: 600; }
+  @keyframes gate-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .gate-spinner { animation: none; } }
 
   ::-webkit-scrollbar { width: 9px; height: 9px; }
   ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 999px; border: 2px solid var(--panel); }
@@ -265,7 +271,6 @@
   <div class="top">
     <span class="brand"><span class="name">goal-mode-pi</span><span class="cwd" id="cwd"></span><span class="rechoose" id="rechoose" hidden>结束，回项目</span></span>
     <span class="top-right">
-      <button id="newThreadBtn" title="新建一场独立会话，当前任务继续运行">＋ 新会话</button>
       <span class="life" id="life">选个项目开始</span>
       <button id="themeBtn" title="切换主题">◐</button>
     </span>
@@ -312,7 +317,7 @@
                   <input type="number" id="queueSemanticRedos" min="0" step="1" value="1" title="结构或证据不达标时，每条自动重做几次" />
                 </label>
                 <label>瞬时错误重试预算
-                  <input type="number" id="queueTransientRetries" min="0" step="1" value="4" title="网络/5xx 等错误的每条重试次数；429 不消耗此预算" />
+                  <input type="number" id="queueTransientRetries" min="0" max="20" step="1" value="20" title="网络、5xx、429 等瞬时错误每条最多重试 20 次" />
                 </label>
               </div>
               <label>单条超时（分钟，0 表示不限时）
@@ -357,7 +362,7 @@
         <div class="bar"><i id="barfill"></i></div>
         <span id="progress">—</span>
         <span id="contextUsage"></span>
-        <span class="gate" id="gate">还在核对</span>
+        <span class="gate" id="gate"><i class="gate-spinner" aria-hidden="true"></i><span id="gateText">核对已静默</span></span>
       </div>
     </section>
     <div class="thread-frames" id="threadFrames"></div>

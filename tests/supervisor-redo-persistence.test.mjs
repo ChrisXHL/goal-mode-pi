@@ -40,7 +40,51 @@ function preparedSupervisor(maxRedos) {
   rmSync(work, { recursive: true, force: true });
 }
 
-console.log("✅ 监督持续推进：默认超过 4 轮仍继续，仅显式预算可暂停");
+// 断线重建 Supervisor 不能洗掉 redoCount/halted，否则反复重连可无限绕过用户配置预算。
+{
+  const work = mkdtempSync(join(tmpdir(), "gm-supervisor-redo-resume-"));
+  const first = new Supervisor({ workdir: work, testCmd: "", maxRedos: 2 });
+  first.onUserTask("用真实证据验收这个持久化任务");
+  first.pendingCritique = undefined;
+  first.agent = {
+    prompt: async () => { first.directives.push("继续修正未达标点"); },
+  };
+  await first.review("第一轮产出");
+  await first.review("第二轮产出");
+  const savedAfterTwo = JSON.parse(readFileSync(join(work, ".goal-mode-pi", "state.json"), "utf8"));
+  assert.equal(savedAfterTwo.supervisorRuntime.redoCount, 2);
+  assert.equal(savedAfterTwo.supervisorRuntime.halted, false);
+
+  const resumed = new Supervisor({ workdir: work, testCmd: "", maxRedos: 2 });
+  const resumedEvents = [];
+  resumed.on("ui", (event) => resumedEvents.push(event));
+  let resumedPrompts = 0;
+  resumed.agent = {
+    prompt: async () => {
+      resumedPrompts++;
+      resumed.directives.push("第三轮仍未达标");
+    },
+  };
+  await resumed.review("断线前待验收产出");
+  assert.equal(resumedPrompts, 1);
+  assert.equal(resumedEvents.some((event) => event.kind === "drive"), false, "重连后不得多发第 3 轮重做");
+  assert.equal(resumedEvents.some((event) => event.kind === "objective" && event.status === "halted"), true);
+
+  const haltedAgain = new Supervisor({ workdir: work, testCmd: "", maxRedos: 2 });
+  let promptsAfterSecondReconnect = 0;
+  haltedAgain.agent = { prompt: async () => { promptsAfterSecondReconnect++; } };
+  await haltedAgain.review("再次重连时的旧产出");
+  assert.equal(promptsAfterSecondReconnect, 0, "已持久化的 halted 不能被 review() 自动激活");
+  assert.equal(haltedAgain.active, false);
+
+  haltedAgain.onUserTask("我提供了新证据，请再试一轮");
+  assert.equal(haltedAgain.active, true, "用户真实新指令可明确重开预算");
+  assert.equal(haltedAgain.redoCount, 0);
+  assert.equal(haltedAgain.halted, false);
+  rmSync(work, { recursive: true, force: true });
+}
+
+console.log("✅ 监督持续推进：显式预算的轮数与 halted 状态可跨断线恢复");
 
 const renderer = readFileSync(join(import.meta.dirname, "..", "renderer", "app.js"), "utf8");
 assert.match(renderer, /已自动重做\\s\*4\\s\*轮仍未达标，停手等你介入/, "恢复旧会话时不应再显示已废弃的固定 4 轮警告");

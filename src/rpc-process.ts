@@ -12,6 +12,7 @@ import type { AgentSessionEvent, RpcCommand, RpcResponse } from "@earendil-works
 export class RpcProcess {
 	readonly process: ChildProcess;
 	private exited = false;
+	private exitError?: Error;
 	private nextId = 0;
 	private stdoutBuffer = "";
 	private stderrBuffer = "";
@@ -44,15 +45,25 @@ export class RpcProcess {
 		this.process.stderr?.on("data", (chunk: string) => {
 			this.stderrBuffer += chunk;
 		});
-		this.process.once("exit", (code, signal) => {
-			this.exited = true;
-			const err = new Error(`pi rpc 退出 (code=${code} signal=${signal}). Stderr: ${this.stderrBuffer}`);
-			for (const [id, p] of this.pending) {
-				this.pending.delete(id);
-				p.reject(err);
-			}
-			for (const l of this.exitListeners) l(code === 0 ? undefined : err);
+		this.process.once("error", (cause) => {
+			this.settleExit(cause instanceof Error ? cause : new Error(String(cause)));
 		});
+		this.process.once("exit", (code, signal) => {
+			const error = code === 0 ? undefined : new Error(`pi rpc 退出 (code=${code} signal=${signal}). Stderr: ${this.stderrBuffer}`);
+			this.settleExit(error);
+		});
+	}
+
+	private settleExit(error?: Error): void {
+		if (this.exited) return;
+		this.exited = true;
+		this.exitError = error;
+		const pendingError = error ?? new Error(`pi rpc 已退出. Stderr: ${this.stderrBuffer}`);
+		for (const [id, request] of this.pending) {
+			this.pending.delete(id);
+			request.reject(pendingError);
+		}
+		for (const listener of this.exitListeners) listener(error);
 	}
 
 	private handleLine(line: string): void {
@@ -75,7 +86,7 @@ export class RpcProcess {
 	}
 
 	send(command: RpcCommand): Promise<RpcResponse> {
-		if (this.exited) throw new Error(`pi rpc 已退出. Stderr: ${this.stderrBuffer}`);
+		if (this.exited) throw this.exitError ?? new Error(`pi rpc 已退出. Stderr: ${this.stderrBuffer}`);
 		const id = command.id ?? `gm_${++this.nextId}_${randomUUID()}`;
 		return new Promise<RpcResponse>((resolve, reject) => {
 			this.pending.set(id, { resolve, reject });
@@ -94,6 +105,10 @@ export class RpcProcess {
 	}
 
 	onExit(listener: (e?: Error) => void): () => void {
+		if (this.exited) {
+			queueMicrotask(() => listener(this.exitError));
+			return () => undefined;
+		}
 		this.exitListeners.add(listener);
 		return () => this.exitListeners.delete(listener);
 	}
