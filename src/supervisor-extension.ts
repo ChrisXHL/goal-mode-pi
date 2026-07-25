@@ -14,8 +14,52 @@ import { isCurrentTaskLedger, loadTaskLedger, saveTaskLedger, taskCompletionProb
 import { deriveExperienceCandidate, experiencePackText, promoteExperience, proposeExperience, recordExperienceOutcome, retrieveExperiencePack, reviseExperience, type ExperienceOutcome } from "./experience-engine.ts";
 import { freezeProblem, implementationProblem, isProductBuildTask, loadProductRequirements, saveProductRequirements, validateProductRequirements, type ProductRequirement } from "./product-requirement-ledger.ts";
 
-/** inject_directive 的去向：GUI 旁挂 = 在面板里给建议；CLI = 直接驱动 executor。 */
+/** inject_directive 的去向：监督作为用户代理，把明确命令交给 executor。 */
 export type SuggestFn = (message: string, urgent: boolean) => void;
+export type UserParticipationFn = (message: string) => boolean;
+
+export const USER_PARTICIPATION_PREFIX = "【必须用户参与｜";
+
+/** 普通监督指令不得把排查、选择或操作转交给用户；真正例外只能走专用工具。 */
+export function directiveDelegatesToUser(message: string): boolean {
+	const normalized = String(message || "").replace(/\s+/g, " ").trim();
+	if (!normalized) return false;
+	// 专用前缀只能由 request_user_participation 的回调产生；普通
+	// inject_directive / ledger 中手写前缀必须视为绕过门禁。
+	if (normalized.startsWith(USER_PARTICIPATION_PREFIX)) return true;
+	const withoutQuoted = normalized
+		.replace(/["“][^"”]{0,160}["”]/g, "")
+		.replace(/['‘][^'’]{0,160}['’]/g, "");
+	const withoutNegated = withoutQuoted
+		.replace(/(?:无需|不要|不得|禁止|避免|不能|不应|不需要)[^。！？；;\n]{0,48}(?:用户|客户)[^。！？；;\n]{0,48}/gi, "")
+		.replace(/(?:do not|don't|must not|never|without)\s+[^.!?\n]{0,40}(?:the\s+)?(?:user|customer)[^.!?\n]{0,40}/gi, "")
+		.replace(/(?:检查|确认|判断|识别|检测)[^。；;]{0,40}(?:是否)?(?:要求|需要)(?:用户|客户)[^。；;]{0,24}/gi, "")
+		// “页面要求登录，执行端使用现有会话”是自主处理条件，不是人工委派。
+		.replace(/(?:若|如果|当)[^。；;]{0,80}(?:要求|需要)(?:用户|客户)[^，,。；;]{0,30}[，,][^。；;]{0,60}(?:执行端|agent|系统)[^。；;]{0,40}(?:使用|继续|自行|自动)[^。；;]*/gi, "");
+	const action = "确认|选择|提供|登录|授权|批准|操作|处理|介入|决定|输入|上传|下载|执行|解决|接手|修改|完成|扫码|签字|付款";
+	return new RegExp(`(?:请\\s*)?(?:让|要求|请求|提示|通知|联系)\\s*(?:用户|客户)[^。！？；;\\n]{0,16}(?:${action})`, "i").test(withoutNegated)
+		|| new RegExp(`请\\s*(?:用户|客户)[^。！？；;\\n]{0,16}(?:${action})`, "i").test(withoutNegated)
+		|| new RegExp(`(?:等待|等|交给|由)\\s*(?:用户|客户)[^。！？；;\\n]{0,20}(?:${action})`, "i").test(withoutNegated)
+		|| new RegExp(`(?:^|[。！？；;\\n])\\s*(?:用户|客户)[^。！？；;\\n]{0,12}(?:需要|必须|应当|先|自行)[^。！？；;\\n]{0,12}(?:${action})`, "i").test(withoutNegated)
+		|| new RegExp(`(?:^|[。！？；;\\n])\\s*(?:用户|客户)[^。！？；;\\n]{0,12}(?:${action})[^。！？；;\\n]{0,8}后(?:再)?继续`, "i").test(withoutNegated)
+		|| /(?:tell|ask|prompt|have|require|wait for)\s+(?:the\s+)?(?:user|customer)\s+(?:(?:to|for)\s+)?(?:confirm|choose|provide|credentials?|log in|authorize|approve|operate|decide|upload|download|fix|handle|complete)/i.test(withoutNegated)
+		|| /(?:the\s+)?(?:user|customer)\s+(?:needs? to|must|should)\s+(?:confirm|choose|provide|log in|authorize|approve|operate|decide|upload|download|fix|handle|complete)/i.test(withoutNegated);
+}
+
+/** 执行端是直接对用户说话的；没有“用户”二字的第二人称请求也属于抛回用户。 */
+export function executorRequestsUserParticipation(message: string): boolean {
+	if (directiveDelegatesToUser(message)) return true;
+	const normalized = String(message || "").replace(/\s+/g, " ").trim();
+	const action = "提供|确认|选择|登录|授权|批准|操作|输入|上传|下载|决定|处理|接手|修改|扫码|发送|发给|完成登录|完成验证";
+	return new RegExp(`(?:^|[。！？!?；;\\n])\\s*(?:如果方便)?\\s*(?:请|麻烦|烦请)\\s*(?:你|您)?[^。！？；;\\n]{0,18}(?:${action})`, "i").test(normalized)
+		|| new RegExp(`(?:^|[。！？!?；;\\n])\\s*(?:你|您)\\s*(?:需要|必须|应当|得)\\s*(?:先)?[^。！？；;\\n]{0,10}(?:${action})`, "i").test(normalized)
+		|| new RegExp(`(?:等|等待)(?:你|您)[^。！？；;\\n]{0,24}(?:${action})[^。！？；;\\n]{0,10}(?:完|后)?(?:再)?继续`, "i").test(normalized)
+		|| /(?:you\s+(?:need to|must|should)|please|could\s+you|would\s+you)\s+(?:first\s+)?(?:confirm|choose|provide|log in|authorize|approve|operate|decide|upload|download|fix|handle|scan)/i.test(normalized);
+}
+
+export function isUserParticipationDirective(message: string): boolean {
+	return String(message || "").trim().startsWith(USER_PARTICIPATION_PREFIX);
+}
 
 /** Exa key：env 优先，否则读 ~/.goal-mode-pi/config.json。有则 web_search 走语义搜索，无则 Bing 兜底。 */
 function exaKey(): string {
@@ -41,14 +85,20 @@ function detectTestCmd(dir: string): string {
 /**
  * 把监督逻辑做成「真工具」，而不是把规则写进 prompt。
  *
- * 监督端不直接驱动执行端（执行端是用户亲自操作的原生 pi）。
- * inject_directive 通过 onSuggest 回调把建议交出去：GUI 在右侧面板显示，CLI 才真正驱动。
+ * 监督端本身保留完整 agent 能力，用于取证、决策和验收；
+ * 最终产出由执行端完成，inject_directive 是代理人下达命令的正式通道。
  *
  * 关键设计：mark_complete 在工具内部强制校验 state.lastTestPassed，
  * 模型无法靠"说我做完了"绕过 —— 事实门写进了工具语义。
  */
-export function createSupervisorExtension(state: GoalModeState, onSuggest: SuggestFn, isCurrent: () => boolean = () => true) {
+export function createSupervisorExtension(
+	state: GoalModeState,
+	onSuggest: SuggestFn,
+	isCurrent: () => boolean = () => true,
+	onUserParticipation?: UserParticipationFn,
+) {
 	return function supervisorExtension(pi: ExtensionAPI): void {
+		let userParticipationIssued = false;
 		const sh = (cmd: string) =>
 			execFileSync("bash", ["-lc", cmd], { cwd: state.workdir, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
 
@@ -150,6 +200,7 @@ export function createSupervisorExtension(state: GoalModeState, onSuggest: Sugge
 				const requirements = (params.requirements ?? []).map((item) => ({ id: item.id.trim(), description: item.description.trim() }));
 				const error = validateRequirements(requirements);
 				if (error) return text(`拒绝：${error}`);
+				if (directiveDelegatesToUser(params.next_action)) return text("拒绝：task ledger 的下一步不能把工作交给用户。先写监督端或执行端可自行尝试的不同路径；确属用户不可替代时使用 request_user_participation。");
 				const previous = loadTaskLedger(state.workdir, state.scopeId);
 				const carry = params.preserve_verified_context === true && previous.taskId === state.taskId;
 				const evidenceById = new Map(previous.requirements.map((item) => [item.id, item.evidence]));
@@ -299,6 +350,7 @@ export function createSupervisorExtension(state: GoalModeState, onSuggest: Sugge
 				if (!isCurrentTaskLedger(ledger, state.taskId, state.contractVersion)) return text("拒绝：先建立 task ledger。");
 				if (params.learned.trim().length < 8 || params.next_action.trim().length < 8) return text("拒绝：每次尝试都要写实际学到的东西和下一步行动。");
 				if (params.outcome !== "success" && /^(重试|再试一次|继续尝试)$/i.test(params.next_action.trim())) return text("拒绝：失败后不能只写原地重试；要换信息源、工具、路径或明确停止边界。");
+				if (directiveDelegatesToUser(params.next_action)) return text("拒绝：失败后的 next_action 不能要求用户接手。先换信息源、工具或实现路径；确属用户不可替代时使用 request_user_participation。");
 				ledger.attempts.push({ action: params.action.trim(), outcome: params.outcome as AttemptOutcome, blocker: params.blocker as BlockerKind, learned: params.learned.trim(), nextAction: params.next_action.trim(), at: new Date().toISOString() }); ledger.nextAction = params.next_action.trim();
 				saveTaskLedger(state.workdir, ledger, state.scopeId); return text(`已记录尝试：${params.outcome}；下一步：${ledger.nextAction}`);
 			},
@@ -442,22 +494,96 @@ export function createSupervisorExtension(state: GoalModeState, onSuggest: Sugge
 			},
 		});
 
-		// —— 建议：监督者不直接操作执行端，只把"下一步该做什么"交出去 ——
+		// —— 代理命令：监督拍板，执行端施工 ——
 
 		pi.registerTool({
 			name: "inject_directive",
-			label: "Redo Directive",
+			label: "Executor Directive",
 			description:
-				"给执行端的重做/改进指令——【会被自动发回执行端让它重做】。写成一条完整、可直接执行的指令：要补哪些数据/维度、怎么改、达标标准。别只说'不够好'。urgent=true 表示应立即处理。",
+				"你是用户的代理人；通过本工具向执行端下达当前任务内的正式命令。不要复述用户原 prompt，只写尚未完成的增量要求。指令会被自动发送给执行端。写成完整、可直接执行的命令：先给一句明确拍板；后续动作必须按执行顺序逐行写成 `1. ...`、`2. ...`，每行只放一个动作。写清要补哪些数据/维度、怎么改、达标标准。严禁要求用户代替 agent 排查、找资料、运行命令、改文件或做选择；真正缺少用户专属权限/凭证/物理动作/不可逆决定时必须改用 request_user_participation。urgent=true 表示应立即处理。",
 			parameters: Type.Object({ message: Type.String(), urgent: Type.Optional(Type.Boolean()) }),
 			execute: async (_id, params) => {
 				if (!isCurrent()) return stale();
+				if (directiveDelegatesToUser(params.message)) return text("拒绝：这条指令把问题抛给了用户。先要求执行端换信息源、工具、实现或验证路径；只有用户拥有不可替代的权限、凭证、物理能力或不可逆决定权时，才可使用 request_user_participation。");
 				state.workRevision = (state.workRevision ?? 0) + 1;
 				state.lastTestPassed = false;
 				state.lastTestRevision = -1;
 				saveState(state);
 				onSuggest(params.message, params.urgent ?? false);
-				return text(`已给出建议: ${params.message}`);
+				return text(`已向执行端下达代理命令: ${params.message}`);
+			},
+		});
+
+		pi.registerTool({
+			name: "request_user_participation",
+			label: "Request User Participation",
+			description:
+				"最后手段：只有用户拥有不可替代的私密凭证/登录验证、外部授权、物理动作，或无法安全代判的不可逆决定时才可请求参与。普通信息缺口、接口失败、不会做、结果不确定、需要查资料都不成立。工具会检查当前 task ledger 的真实失败尝试。",
+			parameters: Type.Object({
+				category: Type.Union([Type.Literal("private_access"), Type.Literal("external_authority"), Type.Literal("physical_action"), Type.Literal("irreversible_choice")]),
+				requirement_id: Type.String(),
+				gap_id: Type.Optional(Type.String()),
+				capabilities_checked: Type.Array(Type.String(), { minItems: 1 }),
+				blocker: Type.String(),
+				evidence: Type.String(),
+				why_user_is_irreplaceable: Type.String(),
+				exact_request: Type.String(),
+				resume_after: Type.String(),
+			}),
+			execute: async (_id, params) => {
+				if (!isCurrent()) return stale();
+				if (state.completed) return text("拒绝：当前任务已完成，不能再创建用户参与请求。");
+				if (!onUserParticipation) return text("拒绝：当前宿主不支持可持久化的用户参与门禁；不能把请求降级成普通执行指令。");
+				if (userParticipationIssued) return text("拒绝：本轮已经创建过一条用户参与请求，不能重复或追加。");
+				const ledger = loadTaskLedger(state.workdir, state.scopeId);
+				if (!isCurrentTaskLedger(ledger, state.taskId, state.contractVersion)) return text("拒绝：请求用户参与前必须先建立当前 task ledger，并记录已尝试路径。");
+				const requirement = ledger.requirements.find((item) => item.id === params.requirement_id.trim());
+				if (!requirement || requirement.evidence.trim().length >= 12)
+					return text("拒绝：requirement_id 必须指向当前任务中一项尚未验收的真实要求。");
+				const gapId = params.gap_id?.trim();
+				if (gapId) {
+					const gap = ledger.gaps.find((item) => item.id === gapId);
+					if (!gap || !gap.critical || gap.status === "resolved") return text("拒绝：gap_id 必须指向当前未解决的关键缺口。");
+				}
+				const capabilities = [...new Set((params.capabilities_checked ?? []).map((item) => item.replace(/\s+/g, " ").trim()).filter((item) => item.length >= 4))];
+				if (!capabilities.length) return text("拒绝：必须写明已检查过的 skill、工具、权限路径或安全默认方案。");
+				const failedAttempts = ledger.attempts.filter((item) =>
+					(item.outcome === "blocked" || item.outcome === "failed")
+					&& item.blocker !== "none"
+					&& item.action.trim().length >= 8
+					&& item.learned.trim().length >= 12,
+				);
+				const distinctAttempts = new Set(failedAttempts.map((item) => item.action.replace(/\s+/g, " ").trim().toLowerCase()));
+				const requiredAttempts = params.category === "irreversible_choice" ? 2 : 1;
+				if (distinctAttempts.size < requiredAttempts) return text(`拒绝：还没有证据证明监督端已无方案。先用 record_task_attempt 记录至少 ${requiredAttempts} 条真实、不同的尝试路径及所得证据。`);
+				const observedEvidence = failedAttempts.map((item) => `${item.action}\n${item.learned}\n${item.blocker}`).join("\n");
+				const categoryEvidence: Record<string, RegExp> = {
+					private_access: /(登录|密码|口令|验证码|双重验证|2fa|otp|token|cookie|api\s*key|密钥|私密凭证|login|password|credential|captcha)/i,
+					external_authority: /(授权|批准|审批|签字|签名|许可|管理员|所有者|付款确认|authorize|approval|permission|signature|owner)/i,
+					physical_action: /(实体|现场|设备|手机|插入|按键|扫码|拍摄|面对面|physical|device|in person|scan)/i,
+					irreversible_choice: /(不可逆|删除|发布|发送|付款|购买|签约|法律|财务|高风险|destructive|irreversible|publish|purchase|payment|legal|financial)/i,
+				};
+				if (!categoryEvidence[params.category].test(observedEvidence)) return text("拒绝：已记录的真实失败尝试不支持所选类别。不能只在本次申请文字里填关键词。");
+				if (params.evidence.trim().length < 16 || params.why_user_is_irreplaceable.trim().length < 16 || params.resume_after.trim().length < 12)
+					return text("拒绝：必须具体写出实际观察证据、为什么只有用户能做，以及用户响应后 agent 将如何继续。");
+				const exactRequest = params.exact_request.trim();
+				if (exactRequest.length < 6 || exactRequest.length > 300 || /(处理剩余|完成剩余|接手任务|解决这个问题|自己修复|把后面做完|排查|调试|搜索|查资料|整理资料|运行命令|修改文件|写代码|跑测试)/i.test(exactRequest))
+					return text("拒绝：只能向用户提出一个最小、明确、不可替代的请求，不能让用户接手剩余任务。");
+				if (/(?:发送|发来|发给|提供|告诉|复制|粘贴|上传|展示|贴出).{0,18}(?:密码|口令|验证码|otp|token|cookie|private\s*key|私钥)|(?:密码|口令|验证码|otp|token|cookie|private\s*key|私钥).{0,18}(?:发送|发来|发给|提供|告诉|复制|粘贴|上传|展示|贴出)/i.test(exactRequest))
+					return text("拒绝：系统只能请用户在可信页面内自行完成验证，严禁索要或展示密码、验证码、token、cookie 或私钥内容。");
+				const requestEvidence: Record<string, RegExp> = {
+					private_access: /(登录|验证|验证码|双重验证|2fa|otp|captcha|login|token|api\s*key|密钥|凭证)/i,
+					external_authority: /(授权|批准|审批|签字|签名|许可|确认付款|authorize|approve|approval|sign|permission)/i,
+					physical_action: /(现场|设备|手机|插入|按键|扫码|拍摄|面对面|physical|device|scan)/i,
+					irreversible_choice: /(不可逆|删除|发布|发送|付款|购买|签约|法律|财务|确认是否|destructive|irreversible|publish|purchase|payment|legal|financial)/i,
+				};
+				if (!requestEvidence[params.category].test(exactRequest)) return text("拒绝：向用户提出的最小动作与所选阻塞类别不一致，不能夹带其他工作或选择。");
+				const labels: Record<string, string> = { private_access: "私密访问", external_authority: "外部授权", physical_action: "物理动作", irreversible_choice: "不可逆决定" };
+				const attempts = failedAttempts.slice(-3).map((item, index) => `${index + 1}. ${item.action} → ${item.learned}`).join("\n");
+				const message = `${USER_PARTICIPATION_PREFIX}${labels[params.category]}】\n关联未完成要求：${requirement.id}｜${requirement.description}\n阻塞：${params.blocker.trim()}\n实际证据：${params.evidence.trim()}\n已检查能力：${capabilities.join("、")}\n监督端已尝试：\n${attempts}\n为什么只有你能做：${params.why_user_is_irreplaceable.trim()}\n只需要你做：${exactRequest}\n你完成后，执行端将继续：${params.resume_after.trim()}`;
+				if (!onUserParticipation(message)) return text("拒绝：已有另一条待处理的用户参与请求，不能重复或替换。");
+				userParticipationIssued = true;
+				return text("已确认这是用户不可替代的参与点；系统将只提出最小请求并暂停，等待用户响应后自动继续原任务。");
 			},
 		});
 

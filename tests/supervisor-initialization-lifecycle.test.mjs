@@ -85,6 +85,8 @@ const fastInitialization = {
 	});
 	supervisor.started = true;
 	supervisor.state.taskId = "task-hang";
+	const statuses = [];
+	supervisor.on("status", (status) => statuses.push(status));
 	let underlyingCalls = 0;
 	supervisor.initializeAgentForTask = async () => {
 		underlyingCalls++;
@@ -92,6 +94,29 @@ const fastInitialization = {
 	};
 	await supervisor.replaceAgentForTask("task-hang");
 	assert.equal(underlyingCalls, 1, "不能在后台累积 21 个永不返回的底层初始化");
+	assert.deepEqual(statuses.at(-1), { phase: "failed", busy: true },
+		"底层监督未确认停止时必须继续封锁并发槽，不能把 failed 当作安全终态");
+	await supervisor.stopAndWait();
+	rmSync(work, { recursive: true, force: true });
+}
+
+// replacement 最终失败必须发布可收口的 failed，而不是永久 initializing/queued。
+{
+	const work = mkdtempSync(join(tmpdir(), "gm-supervisor-init-failed-status-"));
+	const supervisor = new Supervisor({
+		workdir: work,
+		testCmd: "",
+		initializationRetryOptions: { ...fastInitialization, maxRetries: 0 },
+	});
+	supervisor.started = true;
+	supervisor.state.taskId = "task-failed-status";
+	const statuses = [];
+	supervisor.on("status", (status) => statuses.push(status));
+	supervisor.initializeAgentForTask = async () => { throw new Error("permanent initialization failure"); };
+	await supervisor.replaceAgentForTask("task-failed-status");
+	assert.deepEqual(statuses.at(-1), { phase: "failed", busy: false });
+	await supervisor.review("执行端已经结束，监督不可用时也不能让 review Promise 永久悬挂");
+	assert.deepEqual(statuses.at(-1), { phase: "failed", busy: false });
 	await supervisor.stopAndWait();
 	rmSync(work, { recursive: true, force: true });
 }

@@ -331,7 +331,7 @@ function runWithCompactionRetry<T>(session: CompactionRetrySession, operation: (
 }
 
 /**
- * 只改当前 in-process Supervisor/QueueReviewer session 的压缩相关入口。
+ * 只改当前 in-process Supervisor session 的压缩相关入口。
  * compact 覆盖手动与 extension 压缩，_runAutoCompaction 覆盖自动压缩，
  * navigateTree 覆盖分支摘要；同一调用栈只安装一层 stream 包装。
  */

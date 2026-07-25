@@ -141,6 +141,7 @@ export class Loop extends EventEmitter {
 				workdir: this.opts.workdir,
 				testCmd: process.env.TEST_CMD || "",
 				provider: this.opts.provider,
+				scopeId: exec.sessionId,
 			});
 			let findings: string[] = [];
 			let baseFindings = -1;

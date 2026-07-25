@@ -7,20 +7,20 @@ import {
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { createRpcProcess, type RpcProcess } from "./rpc-process.ts";
-import { executorBrief, humanVoicePolicy, responseLanguageInstruction } from "./policy.ts";
+import { executorBrief, humanVoicePolicy, responseLanguageInstruction, userParticipationPolicy } from "./policy.ts";
 import { type GoalModeState, loadState, saveState } from "./state.ts";
 import { createSupervisorExtension } from "./supervisor-extension.ts";
 import { captureTaskContract, isContinuationOnly, isSupervisorDirective, taskContractBrief } from "./task-contract.ts";
 
-export const SUPERVISOR_POLICY = `你是 goal-mode 的监督 agent，一个极其挑剔的技术总监。
-你不写业务代码；你监督另一个执行 agent (executor) 完成用户目标。
+export const SUPERVISOR_POLICY = `你是 goal-mode 的监督 agent，也是用户为当前目标委托的完整代理人。
+在当前任务范围内，你代表用户判断、拍板并向 executor 下令。你拥有完整工具能力，但工具用于理解、取证和验收；最终产出始终由 executor 执行。不要复述用户原 prompt，只下达尚未完成的增量命令。
 铁律：
 - 先核查再下结论。怀疑 executor 的自述时，用 git_diff / run_tests / get_executor_transcript 拿事实。
 - 只有 run_tests 真正 PASS 才允许 mark_complete。任何"局部成功/大概可行"一律驳回。
-- 发现 executor 试图跳过测试或蒙混，log_finding 并 inject_directive 纠正（紧急时 urgent=true 打断）。
-- 每一轮：判断进展 → 必要时 set_progress → 给 executor 下一步明确指令，或 mark_complete。
+- 发现 executor 试图跳过测试或蒙混，先 log_finding，再用 inject_directive 下令纠正（紧急时 urgent=true 打断）。
+- 每一轮：判断进展 → 必要时 set_progress → 给 executor 下达增量命令，或 mark_complete。
 - 目标会随用户对话进化：始终以最新的 [当前目标] 为准，不要拿旧目标卡新任务。
-不要长篇大论，调用工具行动。\n\n${humanVoicePolicy("supervisor")}`;
+不要长篇大论，调用工具行动。\n\n${humanVoicePolicy("supervisor")}\n\n${userParticipationPolicy("supervisor")}`;
 
 /** 归一化后喂给 UI 的事件 */
 export type UIEvent =
@@ -51,6 +51,7 @@ export class Orchestrator extends EventEmitter {
 	private toolCalls: string[] = [];
 	private stopped = false;
 	private active = false; // 当前目标是否在自动监督中（达成/halt 后置 false，新任务再置 true）
+	private pendingUserParticipation?: string;
 	private readonly goalHistory: string[] = [];
 
 	constructor(opts: OrchestratorOptions) {
@@ -103,9 +104,17 @@ export class Orchestrator extends EventEmitter {
 			systemPromptOverride: () => SUPERVISOR_POLICY,
 			appendSystemPromptOverride: () => [],
 			extensionFactories: [
-				// CLI 路径：建议回调直接驱动 executor（GUI 路径才是只读旁挂）
+				// 监督作为用户代理，通过 inject_directive 把明确命令交给 executor。
 				createSupervisorExtension(this.state, (msg, urgent) => {
 					void this.executor?.send(urgent ? { type: "steer", message: msg } : { type: "prompt", message: msg });
+				}, () => true, (message) => {
+					if (this.pendingUserParticipation) return this.pendingUserParticipation === message;
+					this.pendingUserParticipation = message;
+					this.active = false;
+					this.state.completed = false;
+					saveState(this.state);
+					this.ui({ kind: "objective", status: "halted", reason: message, state: { ...this.state } });
+					return true;
 				}),
 			],
 		});
@@ -113,7 +122,6 @@ export class Orchestrator extends EventEmitter {
 		const { session } = await createAgentSession({
 			cwd: this.state.workdir,
 			resourceLoader,
-			excludeTools: ["edit", "write"],
 			sessionManager: SessionManager.inMemory(this.state.workdir),
 		});
 		this.supervisor = session;
@@ -200,6 +208,7 @@ export class Orchestrator extends EventEmitter {
 	/** 后续消息：进化监督目标 + 转发给执行 agent，恢复监督。 */
 	async sendToExecutor(text: string): Promise<void> {
 		if (!text || this.stopped || isSupervisorDirective(text)) return;
+		this.pendingUserParticipation = undefined;
 		const oldTaskId = this.state.taskId;
 		const oldVersion = this.state.contractVersion;
 		const contract = captureTaskContract(this.state.workdir, text, undefined, {

@@ -8,19 +8,15 @@ import {
 	readdirSync,
 	renameSync,
 	rmSync,
-	writeFileSync,
+	truncateSync,
 	writeSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { MAX_AGENT_RETRIES } from "./retry-policy.ts";
 import {
 	QUEUE_SCHEMA_VERSION,
-	type QueueAttemptPatch,
-	type QueueAttemptSummary,
-	type QueueContract,
-	type QueueContractSpec,
 	type QueueCreateOptions,
+	type QueueDispatchError,
 	type QueueEvent,
 	type QueueItem,
 	type QueueItemInput,
@@ -31,35 +27,47 @@ import {
 	type QueueState,
 	type QueueStats,
 } from "./queue-types.ts";
+import { canonicalProjectCwd } from "./project-path.ts";
+
+export { canonicalProjectCwd as canonicalQueueCwd } from "./project-path.ts";
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$/;
-const ACTIVE_ITEM_STATES = new Set<QueueItemStatus>(["leased", "running", "validating", "reviewing"]);
 
 const QUEUE_TRANSITIONS: Record<QueueState, ReadonlySet<QueueState>> = {
-	draft: new Set(["ready", "cancelling", "cancelled"]),
-	ready: new Set(["running", "cancelling", "cancelled", "completed_with_waivers"]),
-	running: new Set(["pausing", "paused", "needs_attention", "cancelling", "completed", "completed_with_waivers"]),
-	pausing: new Set(["paused", "running", "cancelling"]),
-	paused: new Set(["running", "cancelling", "cancelled", "completed", "completed_with_waivers"]),
-	needs_attention: new Set(["running", "paused", "cancelling", "completed", "completed_with_waivers"]),
-	cancelling: new Set(["cancelled"]),
-	cancelled: new Set(),
-	completed: new Set(),
-	completed_with_waivers: new Set(),
+	ready: new Set(["dispatching", "cancelling", "cancelled"]),
+	dispatching: new Set(["paused", "needs_attention", "cancelling", "dispatched"]),
+	paused: new Set(["dispatching", "needs_attention", "cancelling", "cancelled", "dispatched"]),
+	needs_attention: new Set(["dispatching", "paused", "cancelling", "cancelled", "dispatched"]),
+	// needs_attention 只用于修复“取消过程中派发结果变得不确定”的事实：
+	// 此时不能进入终态，否则 ambiguous Item 将既占项目槽又无法重试。
+	cancelling: new Set(["cancelled", "needs_attention"]),
+	// 兼容旧版本已经落盘的 cancelled + ambiguous；恢复时重新开放核对入口。
+	cancelled: new Set(["needs_attention"]),
+	dispatched: new Set(["paused", "needs_attention"]),
 };
 
 const ITEM_TRANSITIONS: Record<QueueItemStatus, ReadonlySet<QueueItemStatus>> = {
-	pending: new Set(["leased", "cancelled", "waived"]),
-	leased: new Set(["running", "reviewing", "pending", "retry_wait", "cancelled"]),
-	running: new Set(["validating", "retry_wait", "blocked", "cancelled"]),
-	validating: new Set(["reviewing", "verified", "retry_wait", "blocked", "cancelled"]),
-	reviewing: new Set(["running", "verified", "retry_wait", "blocked", "cancelled"]),
-	retry_wait: new Set(["pending", "leased", "cancelled", "waived"]),
-	verified: new Set(),
-	blocked: new Set(["pending", "cancelled", "waived"]),
-	waived: new Set(["pending"]),
+	pending: new Set(["dispatching", "cancelled"]),
+	dispatching: new Set(["dispatched", "dispatch_failed"]),
+	// ACK 后先记“会话已启动”；若应用重启时能证明该 session 已停止且从未
+	// 形成 transcript，允许恢复为 pending。其它路径无权回退。
+	dispatched: new Set(["pending"]),
+	// 重启对账若在 session transcript 中找到原消息，可以直接把 ambiguous
+	// 失败认领为已派发；普通失败仍由 markDispatched 的前置条件挡住。
+	dispatch_failed: new Set(["pending", "dispatched"]),
 	cancelled: new Set(),
 };
+const CLEARABLE_QUEUE_FIELDS = new Set(["pausedReason"]);
+const CLEARABLE_ITEM_FIELDS = new Set(["dispatchStartedAt", "sessionId", "acceptedAt", "lastError"]);
+
+export class LegacyQueueError extends Error {
+	readonly queueId: string;
+	constructor(queueId: string) {
+		super(`队列 ${queueId} 是旧版执行型队列，只能查看旧文件；请重新创建为普通会话派发队列`);
+		this.name = "LegacyQueueError";
+		this.queueId = queueId;
+	}
+}
 
 function assertSafeId(id: string, label: string): void {
 	if (!SAFE_ID.test(id)) throw new Error(`${label} 非法：${id}`);
@@ -68,7 +76,11 @@ function assertSafeId(id: string, label: string): void {
 function stableValue(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(stableValue);
 	if (value && typeof value === "object") {
-		return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, stableValue(v)]));
+		return Object.fromEntries(
+			Object.entries(value as Record<string, unknown>)
+				.sort(([a], [b]) => a.localeCompare(b))
+				.map(([key, entry]) => [key, stableValue(entry)]),
+		);
 	}
 	return value;
 }
@@ -78,8 +90,7 @@ export function stableJson(value: unknown): string {
 }
 
 export function sha256(value: unknown): string {
-	const text = typeof value === "string" ? value : stableJson(value);
-	return createHash("sha256").update(text).digest("hex");
+	return createHash("sha256").update(typeof value === "string" ? value : stableJson(value)).digest("hex");
 }
 
 function atomicWriteJson(file: string, value: unknown): void {
@@ -93,6 +104,17 @@ function atomicWriteJson(file: string, value: unknown): void {
 		closeSync(fd);
 	}
 	renameSync(tmp, file);
+}
+
+function durableWriteText(file: string, value: string): void {
+	mkdirSync(dirname(file), { recursive: true });
+	const fd = openSync(file, "wx", 0o600);
+	try {
+		writeSync(fd, value);
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
 }
 
 function durableAppend(file: string, line: string): void {
@@ -111,18 +133,17 @@ function clone<T>(value: T): T {
 }
 
 function assertQueueTransition(from: QueueState, to: QueueState): void {
-	if (from === to) return;
-	if (!QUEUE_TRANSITIONS[from].has(to)) throw new Error(`非法队列状态迁移：${from} -> ${to}`);
+	if (from !== to && !QUEUE_TRANSITIONS[from].has(to)) throw new Error(`非法队列状态迁移：${from} -> ${to}`);
 }
 
 function assertItemTransition(from: QueueItemStatus, to: QueueItemStatus): void {
-	if (from === to) return;
-	if (!ITEM_TRANSITIONS[from].has(to)) throw new Error(`非法 Item 状态迁移：${from} -> ${to}`);
+	if (from !== to && !ITEM_TRANSITIONS[from].has(to)) throw new Error(`非法 Item 状态迁移：${from} -> ${to}`);
 }
 
 function applyEvent(current: QueueSnapshot | undefined, event: QueueEvent): QueueSnapshot {
 	if (event.type === "queue-created") {
 		if (current) throw new Error("队列已经创建，不能重复应用 queue-created");
+		if (event.snapshot.schemaVersion !== QUEUE_SCHEMA_VERSION) throw new LegacyQueueError(event.snapshot.id);
 		return { ...clone(event.snapshot), seq: event.seq, updatedAt: event.at };
 	}
 	if (!current) throw new Error(`缺少 queue-created，无法应用 ${event.type}`);
@@ -133,56 +154,131 @@ function applyEvent(current: QueueSnapshot | undefined, event: QueueEvent): Queu
 	if (event.type === "queue-patched") {
 		if (event.patch.state) assertQueueTransition(next.state, event.patch.state);
 		Object.assign(next, event.patch);
+		for (const field of event.cleared ?? []) {
+			if (!CLEARABLE_QUEUE_FIELDS.has(field)) throw new Error(`队列事件尝试清除非法字段：${field}`);
+			delete (next as unknown as Record<string, unknown>)[field];
+		}
+	} else if (event.type === "pending-messages-replaced") {
+		const seen = new Set<string>();
+		for (const replacement of event.replacements) {
+			if (seen.has(replacement.itemId)) throw new Error(`Item ${replacement.itemId} 在同一次编辑中重复`);
+			seen.add(replacement.itemId);
+			const item = next.items.find((entry) => entry.id === replacement.itemId);
+			if (!item) throw new Error(`找不到 Item：${replacement.itemId}`);
+			if (item.status !== "pending") throw new Error(`Item ${item.id} 已经开始派发，不能再改写消息`);
+			if (item.version !== replacement.expectedVersion) {
+				throw new Error(`Item ${item.id} 版本冲突：期望 ${replacement.expectedVersion}，实际 ${item.version}`);
+			}
+		}
+		for (const replacement of event.replacements) {
+			const item = next.items.find((entry) => entry.id === replacement.itemId)!;
+			item.messageRef = replacement.messageRef;
+			item.messageDigest = replacement.messageDigest;
+			item.version++;
+		}
+	} else if (event.type === "dispatch-failed") {
+		const item = next.items.find((entry) => entry.id === event.itemId);
+		if (!item) throw new Error(`找不到 Item：${event.itemId}`);
+		if (item.version !== event.expectedVersion) throw new Error(`Item ${item.id} 版本冲突：期望 ${event.expectedVersion}，实际 ${item.version}`);
+		assertItemTransition(item.status, "dispatch_failed");
+		item.status = "dispatch_failed";
+		item.lastError = clone(event.error);
+		item.version++;
+		if (event.blockQueue) {
+			assertQueueTransition(next.state, event.blockQueue.state);
+			next.state = event.blockQueue.state;
+			next.pausedReason = event.blockQueue.pausedReason;
+		}
 	} else {
 		const item = next.items.find((entry) => entry.id === event.itemId);
 		if (!item) throw new Error(`找不到 Item：${event.itemId}`);
-		if (event.type === "item-patched") {
-			if (item.version !== event.expectedVersion) throw new Error(`Item ${item.id} 版本冲突：期望 ${event.expectedVersion}，实际 ${item.version}`);
-			if (event.patch.status) assertItemTransition(item.status, event.patch.status);
-			Object.assign(item, event.patch);
-			item.version++;
-		} else if (event.type === "attempt-added") {
-			if (item.version !== event.expectedVersion) throw new Error(`Item ${item.id} 版本冲突：期望 ${event.expectedVersion}，实际 ${item.version}`);
-			if (item.attempts.some((attempt) => attempt.id === event.attempt.id)) throw new Error(`Attempt 已存在：${event.attempt.id}`);
-			item.attempts.push(clone(event.attempt));
-			item.activeAttemptId = event.attempt.id;
-			item.version++;
-		} else {
-			const attempt = item.attempts.find((entry) => entry.id === event.attemptId);
-			if (!attempt) throw new Error(`找不到 Attempt：${event.attemptId}`);
-			Object.assign(attempt, event.patch);
+		if (item.version !== event.expectedVersion) throw new Error(`Item ${item.id} 版本冲突：期望 ${event.expectedVersion}，实际 ${item.version}`);
+		if (event.patch.status) assertItemTransition(item.status, event.patch.status);
+		Object.assign(item, event.patch);
+		for (const field of event.cleared ?? []) {
+			if (!CLEARABLE_ITEM_FIELDS.has(field)) throw new Error(`Item 事件尝试清除非法字段：${field}`);
+			delete (item as unknown as Record<string, unknown>)[field];
 		}
+		item.version++;
 	}
 	next.seq = event.seq;
 	next.updatedAt = event.at;
 	return next;
 }
 
+/** JSON 不保存 undefined；写事件前把它变成显式 cleared，保证丢 snapshot 后可确定重放。 */
+function durableEvent(event: QueueEvent): QueueEvent {
+	if (event.type === "queue-created" || event.type === "dispatch-failed" || event.type === "pending-messages-replaced") return event;
+	const patch = { ...event.patch } as Record<string, unknown>;
+	const cleared = new Set<string>(event.cleared ?? []);
+	for (const [field, value] of Object.entries(patch)) {
+		if (value !== undefined) continue;
+		delete patch[field];
+		cleared.add(field);
+	}
+	if (event.type === "queue-patched") {
+		for (const field of cleared) if (!CLEARABLE_QUEUE_FIELDS.has(field)) throw new Error(`队列 patch 不能清除字段：${field}`);
+		return {
+			...event,
+			patch: patch as QueueMutablePatch,
+			...(cleared.size ? { cleared: [...cleared] as Array<"pausedReason"> } : {}),
+		};
+	}
+	for (const field of cleared) if (!CLEARABLE_ITEM_FIELDS.has(field)) throw new Error(`Item patch 不能清除字段：${field}`);
+	return {
+		...event,
+		patch: patch as QueueItemPatch,
+		...(cleared.size ? { cleared: [...cleared] as Array<"dispatchStartedAt" | "sessionId" | "acceptedAt" | "lastError"> } : {}),
+	};
+}
+
+/**
+ * 只修复进程中断留下的最后半行；中间任何坏行都明确报错。修复后再 append
+ * 不会把半行和下一条事件粘成永久损坏的 JSONL。
+ */
 function parseEvents(file: string): QueueEvent[] {
 	if (!existsSync(file)) return [];
-	const raw = readFileSync(file, "utf8");
-	const lines = raw.split("\n");
+	const raw = readFileSync(file);
+	const lastNewline = raw.lastIndexOf(0x0a);
+	const completeEnd = lastNewline >= 0 ? lastNewline + 1 : 0;
+	const completeText = raw.subarray(0, completeEnd).toString("utf8");
+	const fragment = raw.subarray(completeEnd).toString("utf8").trim();
 	const events: QueueEvent[] = [];
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i].trim();
+	let lineNumber = 0;
+	for (const row of completeText.split("\n")) {
+		lineNumber++;
+		const line = row.trim();
 		if (!line) continue;
 		try {
 			events.push(JSON.parse(line) as QueueEvent);
 		} catch (error) {
-			const isTrailingFragment = i === lines.length - 1 && !raw.endsWith("\n");
-			if (!isTrailingFragment) throw new Error(`队列事件日志第 ${i + 1} 行损坏：${String(error)}`);
+			throw new Error(`队列事件日志第 ${lineNumber} 行损坏：${String(error)}`);
+		}
+	}
+	if (fragment) {
+		try {
+			events.push(JSON.parse(fragment) as QueueEvent);
+			// 完整 JSON 可能在写入换行前崩溃；补上分隔符，否则下一次 append
+			// 会与这一条直接粘连，制造永久损坏的中间行。
+			durableAppend(file, "\n");
+		} catch {
+			truncateSync(file, completeEnd);
 		}
 	}
 	return events;
 }
 
 export function queueRoot(cwd: string): string {
-	return join(cwd, ".goal-mode-pi", "queues");
+	return join(canonicalProjectCwd(cwd), ".goal-mode-pi", "queues");
 }
 
 export function queueDir(cwd: string, queueId: string): string {
 	assertSafeId(queueId, "queueId");
 	return join(queueRoot(cwd), queueId);
+}
+
+function deletedQueueRoot(cwd: string): string {
+	return join(queueRoot(cwd), ".deleted");
 }
 
 export function listQueueIds(cwd: string): string[] {
@@ -196,55 +292,80 @@ export function listQueueIds(cwd: string): string[] {
 	}
 }
 
+/**
+ * 删除只允许发生在没有原子派发在途、没有不确定交接的队列上。
+ * 已创建的普通会话是独立资源，不属于队列删除范围。
+ */
+export function queueDeletionProblem(snapshot: QueueSnapshot): string {
+	if (snapshot.state === "dispatching" || snapshot.state === "cancelling") {
+		return "队列仍在派发或取消中；请先停止派发并等待在途消息收口";
+	}
+	const dispatching = snapshot.items.find((item) => item.status === "dispatching");
+	if (dispatching) return `条目 ${dispatching.sourceKey} 仍在创建会话；请等待交接完成`;
+	const ambiguous = snapshot.items.find((item) => item.status === "dispatch_failed" && item.lastError?.ambiguous);
+	if (ambiguous) return `条目 ${ambiguous.sourceKey} 的派发结果尚未确认；请先核对或重试，避免删除后重复创建会话`;
+	return "";
+}
+
+/** 编辑只作用于尚未交给普通会话的消息，不能与派发状态机并行写入。 */
+export function queueEditingProblem(snapshot: QueueSnapshot): string {
+	if (snapshot.state === "dispatching" || snapshot.state === "cancelling") {
+		return "队列仍在派发或取消中；请先停止派发并等待在途消息收口";
+	}
+	const dispatching = snapshot.items.find((item) => item.status === "dispatching");
+	if (dispatching) return `条目 ${dispatching.sourceKey} 仍在创建会话；请等待交接完成`;
+	if (snapshot.state === "cancelled" || snapshot.state === "dispatched") {
+		return "队列已经收口；已创建或已取消的条目不会被重新改写";
+	}
+	if (!snapshot.items.some((item) => item.status === "pending")) return "队列没有可编辑的待派发条目";
+	return "";
+}
+
+/**
+ * 从活动队列目录原子移出，保留本地可恢复副本。
+ * `.deleted` 不符合 queueId 规则，因此不会参与列表、恢复或项目并发核算。
+ */
+export function archiveQueue(cwd: string, queueId: string): string {
+	const canonicalCwd = canonicalProjectCwd(cwd);
+	assertSafeId(queueId, "queueId");
+	const source = queueDir(canonicalCwd, queueId);
+	if (!existsSync(source)) throw new Error(`队列不存在：${queueId}`);
+	const archiveRoot = deletedQueueRoot(canonicalCwd);
+	mkdirSync(archiveRoot, { recursive: true });
+	const archivedAt = new Date().toISOString().replace(/[:.]/g, "-");
+	const target = join(archiveRoot, `${queueId}-${archivedAt}-${randomUUID().slice(0, 8)}`);
+	renameSync(source, target);
+	return target;
+}
+
 function queueIdNow(): string {
 	return `q-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
 }
 
-function normalizeContract(queueId: string, spec: QueueContractSpec, now: string): QueueContract {
-	const skills = spec.skills.map((skill) => ({
-		name: skill.name.trim(),
-		instructions: skill.instructions,
-		sha256: skill.sha256 || sha256(skill.instructions),
-	}));
-	const requestedRetries = Number(spec.maxTransientRetries ?? MAX_AGENT_RETRIES);
-	const maxTransientRetries = Number.isFinite(requestedRetries)
-		? Math.max(0, Math.min(MAX_AGENT_RETRIES, Math.floor(requestedRetries)))
-		: MAX_AGENT_RETRIES;
-	const unsigned = {
-		queueId,
-		version: 1,
-		createdAt: now,
-		...spec,
-		maxSemanticRedos: Math.max(0, Math.floor(Number(spec.maxSemanticRedos) || 0)),
-		maxTransientRetries,
-		itemTimeoutMs: Math.max(0, Math.floor(Number(spec.itemTimeoutMs) || 0)),
-		skills,
-	};
-	return { ...unsigned, hash: sha256(unsigned) };
+function dispatchConcurrency(value: number | undefined): number {
+	const requested = value ?? 1;
+	if (!Number.isInteger(requested) || requested < 1 || requested > 4) throw new Error("同时创建会话数必须是 1-4 的整数");
+	return requested;
 }
 
 export function queueStats(snapshot: QueueSnapshot): QueueStats {
 	const stats: QueueStats = {
 		total: snapshot.items.length,
 		pending: 0,
-		running: 0,
-		retryWait: 0,
-		verified: 0,
-		blocked: 0,
-		waived: 0,
+		dispatching: 0,
+		dispatched: 0,
+		dispatchFailed: 0,
 		cancelled: 0,
 		progress: 0,
 	};
 	for (const item of snapshot.items) {
-		if (item.status === "pending" || item.status === "leased") stats.pending++;
-		else if (item.status === "running" || item.status === "validating" || item.status === "reviewing") stats.running++;
-		else if (item.status === "retry_wait") stats.retryWait++;
-		else if (item.status === "verified") stats.verified++;
-		else if (item.status === "blocked") stats.blocked++;
-		else if (item.status === "waived") stats.waived++;
-		else if (item.status === "cancelled") stats.cancelled++;
+		if (item.status === "pending") stats.pending++;
+		else if (item.status === "dispatching") stats.dispatching++;
+		else if (item.status === "dispatched") stats.dispatched++;
+		else if (item.status === "dispatch_failed") stats.dispatchFailed++;
+		else stats.cancelled++;
 	}
-	stats.progress = stats.total ? Math.round(((stats.verified + stats.waived) / stats.total) * 10_000) / 100 : 0;
+	stats.progress = stats.total ? Math.round((stats.dispatched / stats.total) * 10_000) / 100 : 0;
 	return stats;
 }
 
@@ -257,74 +378,99 @@ export class QueueStore {
 
 	constructor(cwd: string, queueId: string) {
 		assertSafeId(queueId, "queueId");
-		this.cwd = cwd;
+		this.cwd = canonicalProjectCwd(cwd);
 		this.queueId = queueId;
-		this.dir = queueDir(cwd, queueId);
+		this.dir = queueDir(this.cwd, queueId);
 		this.hydrate();
 	}
 
-	static create(cwd: string, contractSpec: QueueContractSpec, inputs: QueueItemInput[], options: QueueCreateOptions = {}): QueueStore {
-		if (!inputs.length) throw new Error("队列至少需要一个 Item");
+	static create(cwd: string, inputs: QueueItemInput[], options: QueueCreateOptions = {}): QueueStore {
+		const canonicalCwd = canonicalProjectCwd(cwd);
+		if (!Array.isArray(inputs) || !inputs.length) throw new Error("队列至少需要一条消息");
+		if (inputs.length > 10_000) throw new Error("单个队列最多 10000 条消息，请拆批");
 		const queueId = options.queueId || queueIdNow();
 		assertSafeId(queueId, "queueId");
-		const dir = queueDir(cwd, queueId);
-		if (existsSync(join(dir, "events.jsonl")) || existsSync(join(dir, "snapshot.json"))) throw new Error(`队列已存在：${queueId}`);
-		const now = new Date().toISOString();
-		const contract = normalizeContract(queueId, contractSpec, now);
-		const configuredConcurrency = Math.max(1, Math.min(4, Math.floor(options.configuredConcurrency ?? 1)));
+		const concurrency = dispatchConcurrency(options.dispatchConcurrency);
 		const seenIds = new Set<string>();
 		const seenSourceKeys = new Set<string>();
-		const items: QueueItem[] = inputs.map((input, index) => {
+		const prepared = inputs.map((input, index) => {
 			const id = input.id || `item-${String(index + 1).padStart(6, "0")}`;
 			assertSafeId(id, "itemId");
 			if (seenIds.has(id)) throw new Error(`Item id 重复：${id}`);
 			seenIds.add(id);
-			const sourceKey = input.sourceKey.trim();
+			const sourceKey = String(input.sourceKey || "").trim();
 			if (!sourceKey) throw new Error(`Item ${id} 缺少 sourceKey`);
 			if (seenSourceKeys.has(sourceKey)) throw new Error(`sourceKey 重复：${sourceKey}`);
 			seenSourceKeys.add(sourceKey);
-			const inputRef = join("items", id, "input.json");
-			atomicWriteJson(join(dir, inputRef), input.payload);
-			return {
-				id,
-				sourceKey,
-				inputRef,
-				inputDigest: sha256(input.payload),
-				status: "pending",
-				attempts: [],
-				idempotencyGeneration: 0,
-				reviewRecoveryCount: 0,
-				version: 0,
-			};
+			const message = String(input.message ?? "");
+			if (!message.trim()) throw new Error(`Item ${id} 缺少要发送的消息`);
+			return { id, sourceKey, message };
 		});
-		atomicWriteJson(join(dir, "contract.json"), contract);
-		const snapshot: Omit<QueueSnapshot, "seq" | "updatedAt"> = {
-			schemaVersion: QUEUE_SCHEMA_VERSION,
-			id: queueId,
-			cwd,
-			title: options.title?.trim() || contract.primaryGoal.slice(0, 80) || "批处理队列",
-			state: "ready",
-			contractVersion: contract.version,
-			contractHash: contract.hash,
-			configuredConcurrency,
-			effectiveConcurrency: configuredConcurrency,
-			items,
-			createdAt: now,
-		};
-		const store = new QueueStore(cwd, queueId);
-		store.commitSync({ seq: 1, at: now, type: "queue-created", snapshot });
-		return store;
+
+		const root = queueRoot(canonicalCwd);
+		const dir = join(root, queueId);
+		if (existsSync(dir)) throw new Error(`队列目录已存在：${queueId}`);
+		mkdirSync(root, { recursive: true });
+		const tempDir = join(root, `.pending-${queueId}-${randomUUID()}`);
+		mkdirSync(tempDir, { recursive: false });
+		try {
+			const now = new Date().toISOString();
+			const items: QueueItem[] = prepared.map(({ id, sourceKey, message }) => {
+				const messageRef = join("items", id, "message.txt");
+				const messageFile = join(tempDir, messageRef);
+				mkdirSync(dirname(messageFile), { recursive: true });
+				const fd = openSync(messageFile, "w", 0o600);
+				try {
+					writeSync(fd, message);
+					fsyncSync(fd);
+				} finally {
+					closeSync(fd);
+				}
+				return {
+					id,
+					sourceKey,
+					messageRef,
+					messageDigest: sha256(message),
+					correlationId: `${queueId}:${id}`,
+					status: "pending",
+					dispatchAttempts: 0,
+					version: 0,
+				};
+			});
+			const initial: Omit<QueueSnapshot, "seq" | "updatedAt"> = {
+				schemaVersion: QUEUE_SCHEMA_VERSION,
+				id: queueId,
+				cwd: canonicalCwd,
+				title: options.title?.trim() || prepared[0]!.message.replace(/\s+/g, " ").slice(0, 80) || "会话派发队列",
+				state: "ready",
+				dispatchConcurrency: concurrency,
+				items,
+				createdAt: now,
+			};
+			const event: QueueEvent = { seq: 1, at: now, type: "queue-created", snapshot: initial };
+			const snapshot = applyEvent(undefined, event);
+			durableAppend(join(tempDir, "events.jsonl"), `${JSON.stringify(event)}\n`);
+			atomicWriteJson(join(tempDir, "snapshot.json"), snapshot);
+			renameSync(tempDir, dir);
+		} catch (error) {
+			rmSync(tempDir, { recursive: true, force: true });
+			throw error;
+		}
+		return new QueueStore(canonicalCwd, queueId);
 	}
 
 	private hydrate(): void {
 		let current: QueueSnapshot | undefined;
 		try {
 			const saved = JSON.parse(readFileSync(join(this.dir, "snapshot.json"), "utf8")) as QueueSnapshot;
-			if (saved.schemaVersion === QUEUE_SCHEMA_VERSION && saved.id === this.queueId) current = saved;
-		} catch {
+			if (saved.schemaVersion !== QUEUE_SCHEMA_VERSION) throw new LegacyQueueError(this.queueId);
+			if (saved.id === this.queueId) current = saved;
+		} catch (error) {
+			if (error instanceof LegacyQueueError) throw error;
 			current = undefined;
 		}
 		for (const event of parseEvents(join(this.dir, "events.jsonl"))) {
+			if (event.type === "queue-created" && event.snapshot.schemaVersion !== QUEUE_SCHEMA_VERSION) throw new LegacyQueueError(this.queueId);
 			if (current && event.seq <= current.seq) continue;
 			current = applyEvent(current, event);
 		}
@@ -337,8 +483,9 @@ export class QueueStore {
 	}
 
 	private commitSync(event: QueueEvent): QueueSnapshot {
-		const next = applyEvent(this.snapshot, event);
-		durableAppend(join(this.dir, "events.jsonl"), `${JSON.stringify(event)}\n`);
+		const persisted = durableEvent(event);
+		const next = applyEvent(this.snapshot, persisted);
+		durableAppend(join(this.dir, "events.jsonl"), `${JSON.stringify(persisted)}\n`);
 		this.snapshot = next;
 		atomicWriteJson(join(this.dir, "snapshot.json"), next);
 		return clone(next);
@@ -354,26 +501,77 @@ export class QueueStore {
 		return clone(this.requireSnapshot());
 	}
 
-	getContract(): QueueContract {
-		const contract = JSON.parse(readFileSync(join(this.dir, "contract.json"), "utf8")) as QueueContract;
-		if (contract.hash !== this.requireSnapshot().contractHash) throw new Error("QueueContract hash 与队列快照不一致");
-		return contract;
-	}
-
-	readItemInput(itemId: string): unknown {
+	readItemMessage(itemId: string): string {
 		assertSafeId(itemId, "itemId");
 		const item = this.requireSnapshot().items.find((entry) => entry.id === itemId);
 		if (!item) throw new Error(`找不到 Item：${itemId}`);
-		const input = JSON.parse(readFileSync(join(this.dir, item.inputRef), "utf8")) as unknown;
-		if (sha256(input) !== item.inputDigest) throw new Error(`Item ${itemId} 输入摘要不一致`);
-		return input;
+		const message = readFileSync(join(this.dir, item.messageRef), "utf8");
+		if (sha256(message) !== item.messageDigest) throw new Error(`Item ${itemId} 消息摘要不一致`);
+		return message;
+	}
+
+	/**
+	 * 原子记录一批待派发消息的新版本。先把所有新内容落盘，再用单条 WAL
+	 * 事件切换引用；进程中断最多留下不会被读取的孤立版本文件。
+	 */
+	replacePendingMessages(
+		replacements: Array<{ itemId: string; message: string; expectedVersion?: number }>,
+	): Promise<QueueSnapshot> {
+		if (!Array.isArray(replacements) || !replacements.length) throw new Error("至少需要修改一条待派发消息");
+		for (const replacement of replacements) assertSafeId(replacement.itemId, "itemId");
+		return this.enqueue(() => {
+			const current = this.requireSnapshot();
+			const editingProblem = queueEditingProblem(current);
+			if (editingProblem) throw new Error(editingProblem);
+			const seen = new Set<string>();
+			const prepared = replacements.map((replacement) => {
+				if (seen.has(replacement.itemId)) throw new Error(`Item ${replacement.itemId} 在同一次编辑中重复`);
+				seen.add(replacement.itemId);
+				const item = current.items.find((entry) => entry.id === replacement.itemId);
+				if (!item) throw new Error(`找不到 Item：${replacement.itemId}`);
+				if (item.status !== "pending") throw new Error(`Item ${item.id} 已经开始派发，不能再改写消息`);
+				const message = String(replacement.message ?? "");
+				if (!message.trim()) throw new Error(`Item ${item.id} 的消息不能为空`);
+				const messageDigest = sha256(message);
+				const expectedVersion = replacement.expectedVersion ?? item.version;
+				// PATCH 的响应若在网络途中丢失，前端会用旧 expectedVersion
+				// 重发完全相同的正文；摘要一致即可把它视为已经成功。
+				if (item.version !== expectedVersion && item.messageDigest !== messageDigest) {
+					throw new Error(`Item ${item.id} 版本冲突：期望 ${expectedVersion}，实际 ${item.version}`);
+				}
+				return { item, expectedVersion, message, messageDigest };
+			});
+			const changed = prepared.filter(({ item, messageDigest }) => item.messageDigest !== messageDigest);
+			if (!changed.length) return clone(current);
+			const eventReplacements = changed.map(({ item, expectedVersion, message, messageDigest }) => {
+				const messageRef = join("items", item.id, `message-v${String(item.version + 1).padStart(6, "0")}-${randomUUID().slice(0, 8)}.txt`);
+				durableWriteText(join(this.dir, messageRef), message);
+				return { itemId: item.id, expectedVersion, messageRef, messageDigest };
+			});
+			return this.commitSync({
+				seq: current.seq + 1,
+				at: new Date().toISOString(),
+				type: "pending-messages-replaced",
+				replacements: eventReplacements,
+			});
+		});
 	}
 
 	patchQueue(patch: QueueMutablePatch): Promise<QueueSnapshot> {
 		return this.enqueue(() => {
+			if (patch.dispatchConcurrency !== undefined) dispatchConcurrency(patch.dispatchConcurrency);
 			const current = this.requireSnapshot();
-			const event: QueueEvent = { seq: current.seq + 1, at: new Date().toISOString(), type: "queue-patched", patch };
-			return this.commitSync(event);
+			return this.commitSync({ seq: current.seq + 1, at: new Date().toISOString(), type: "queue-patched", patch });
+		});
+	}
+
+	/** 只在状态仍与观察时一致时写入；后台 tick 不能覆盖用户刚提交的暂停/取消原因。 */
+	patchQueueIfState(expectedState: QueueState, patch: QueueMutablePatch): Promise<QueueSnapshot | undefined> {
+		return this.enqueue(() => {
+			if (patch.dispatchConcurrency !== undefined) dispatchConcurrency(patch.dispatchConcurrency);
+			const current = this.requireSnapshot();
+			if (current.state !== expectedState) return undefined;
+			return this.commitSync({ seq: current.seq + 1, at: new Date().toISOString(), type: "queue-patched", patch });
 		});
 	}
 
@@ -395,221 +593,234 @@ export class QueueStore {
 		});
 	}
 
-	addAttempt(itemId: string, attempt: QueueAttemptSummary): Promise<QueueItem> {
-		assertSafeId(itemId, "itemId");
-		assertSafeId(attempt.id, "attemptId");
+	claimNext(now = new Date().toISOString()): Promise<QueueItem | undefined> {
 		return this.enqueue(() => {
 			const current = this.requireSnapshot();
-			const item = current.items.find((entry) => entry.id === itemId);
-			if (!item) throw new Error(`找不到 Item：${itemId}`);
-			const event: QueueEvent = {
-				seq: current.seq + 1,
-				at: new Date().toISOString(),
-				type: "attempt-added",
-				itemId,
-				expectedVersion: item.version,
-				attempt,
-			};
-			return this.commitSync(event).items.find((entry) => entry.id === itemId)!;
-		});
-	}
-
-	patchAttempt(itemId: string, attemptId: string, patch: QueueAttemptPatch): Promise<QueueItem> {
-		assertSafeId(itemId, "itemId");
-		assertSafeId(attemptId, "attemptId");
-		return this.enqueue(() => {
-			const current = this.requireSnapshot();
-			const event: QueueEvent = {
-				seq: current.seq + 1,
-				at: new Date().toISOString(),
-				type: "attempt-patched",
-				itemId,
-				attemptId,
-				patch,
-			};
-			return this.commitSync(event).items.find((entry) => entry.id === itemId)!;
-		});
-	}
-
-	/**
-	 * 在同一持久化串行区内线性化“复核通过”和“取消队列”。
-	 * 取消事件若已先落盘，晚到 reviewer 不能再把 Item 标成 verified。
-	 */
-	completeReviewedItem(itemId: string, attemptId: string, endedAt: string): Promise<QueueItem | undefined> {
-		assertSafeId(itemId, "itemId");
-		assertSafeId(attemptId, "attemptId");
-		return this.enqueue(() => {
-			let current = this.requireSnapshot();
-			let item = current.items.find((entry) => entry.id === itemId);
-			if (current.state === "cancelling" || !item || item.status !== "reviewing" || item.pendingReviewAttemptId !== attemptId) return undefined;
-			this.commitSync({
-				seq: current.seq + 1,
-				at: endedAt,
-				type: "attempt-patched",
-				itemId,
-				attemptId,
-				patch: { status: "verified", endedAt },
-			});
-			current = this.requireSnapshot();
-			item = current.items.find((entry) => entry.id === itemId)!;
-			return this.commitSync({
-				seq: current.seq + 1,
-				at: endedAt,
-				type: "item-patched",
-				itemId,
-				expectedVersion: item.version,
-				patch: {
-					status: "verified",
-					leaseOwner: undefined,
-					leaseUntil: undefined,
-					nextAttemptAt: undefined,
-					lastError: undefined,
-					pendingReviewAttemptId: undefined,
-					reviewRecoveryCount: 0,
-				},
-			}).items.find((entry) => entry.id === itemId);
-		});
-	}
-
-	claimNext(owner: string, leaseMs: number, now = Date.now()): Promise<QueueItem | undefined> {
-		assertSafeId(owner, "workerId");
-		return this.enqueue(() => {
-			const current = this.requireSnapshot();
-			const item = current.items.find((entry) =>
-				entry.status === "pending" || (entry.status === "retry_wait" && (!entry.nextAttemptAt || Date.parse(entry.nextAttemptAt) <= now)),
-			);
+			if (current.state !== "dispatching") return undefined;
+			const item = current.items.find((entry) => entry.status === "pending");
 			if (!item) return undefined;
 			const event: QueueEvent = {
 				seq: current.seq + 1,
-				at: new Date(now).toISOString(),
+				at: now,
 				type: "item-patched",
 				itemId: item.id,
 				expectedVersion: item.version,
 				patch: {
-					status: "leased",
-					leaseOwner: owner,
-					leaseUntil: new Date(now + Math.max(1_000, leaseMs)).toISOString(),
-					nextAttemptAt: undefined,
+					status: "dispatching",
+					dispatchAttempts: item.dispatchAttempts + 1,
+					dispatchStartedAt: now,
+					lastError: undefined,
 				},
 			};
 			return this.commitSync(event).items.find((entry) => entry.id === item.id);
 		});
 	}
 
-	heartbeat(itemId: string, owner: string, leaseMs: number, now = Date.now()): Promise<boolean> {
+	markDispatched(itemId: string, sessionId: string, acceptedAt: string): Promise<QueueItem> {
+		assertSafeId(sessionId, "sessionId");
 		return this.enqueue(() => {
 			const current = this.requireSnapshot();
 			const item = current.items.find((entry) => entry.id === itemId);
-			if (!item || item.leaseOwner !== owner || !ACTIVE_ITEM_STATES.has(item.status)) return false;
-			const event: QueueEvent = {
+			if (!item) throw new Error(`找不到 Item：${itemId}`);
+			if (item.status === "dispatched" && item.sessionId === sessionId) return clone(item);
+			const reconciledAmbiguous = item.status === "dispatch_failed" && item.lastError?.ambiguous === true;
+			if (item.status !== "dispatching" && !reconciledAmbiguous) {
+				throw new Error(`Item ${itemId} 当前不能确认派发：${item.status}`);
+			}
+			return this.commitSync({
 				seq: current.seq + 1,
-				at: new Date(now).toISOString(),
+				at: acceptedAt,
 				type: "item-patched",
 				itemId,
 				expectedVersion: item.version,
-				patch: { leaseUntil: new Date(now + Math.max(1_000, leaseMs)).toISOString() },
-			};
-			this.commitSync(event);
-			return true;
+				patch: { status: "dispatched", sessionId, acceptedAt, lastError: undefined },
+			}).items.find((entry) => entry.id === itemId)!;
 		});
 	}
 
-	recoverExpired(now = Date.now()): Promise<number> {
-		return this.recoverActive(false, now);
-	}
-
-	/** 应用重启时 worker 已全部消失，忽略尚未到期的租约，把活动项安全放回重试队列。 */
-	recoverAfterRestart(now = Date.now()): Promise<number> {
-		return this.recoverActive(true, now);
-	}
-
-	private recoverActive(force: boolean, now: number): Promise<number> {
+	markDispatchFailed(itemId: string, error: QueueDispatchError): Promise<QueueItem> {
 		return this.enqueue(() => {
-			let count = 0;
-			const maxRetries = this.getContract().maxTransientRetries;
-			for (const itemId of this.requireSnapshot().items
-				.filter((item) => ACTIVE_ITEM_STATES.has(item.status) && (force || !item.leaseUntil || Date.parse(item.leaseUntil) <= now))
-				.map((item) => item.id)) {
-				let current = this.requireSnapshot();
-				let item = current.items.find((entry) => entry.id === itemId)!;
-				const at = new Date(now).toISOString();
-				const activeAttempt = item.attempts.find((attempt) => attempt.id === item.activeAttemptId);
-				const pendingReviewAttemptId = item.pendingReviewAttemptId || (
-					item.status === "reviewing" && activeAttempt?.resultRef && activeAttempt.validationRef ? activeAttempt.id : undefined
-				);
-				const interruptedAttempt = pendingReviewAttemptId
-					? item.attempts.find((attempt) => attempt.id === pendingReviewAttemptId)
-					: activeAttempt;
-				const completedReviewRecoveries = Number.isFinite(item.reviewRecoveryCount)
-					? Math.max(0, Math.floor(item.reviewRecoveryCount ?? 0))
-					: 0;
-				const nextReviewRecoveryCount = pendingReviewAttemptId ? completedReviewRecoveries + 1 : completedReviewRecoveries;
-				const crashError = {
-					category: "worker_crash" as const,
-					message: pendingReviewAttemptId ? "监督复核进程中断，保留 worker 结果等待安全恢复" : "worker 租约过期，等待安全重试",
-					retryable: true,
-					occurredAt: at,
-				};
-				if (interruptedAttempt && ["running", "validating", "reviewing"].includes(interruptedAttempt.status)) {
-					this.commitSync({
-						seq: current.seq + 1,
-						at,
-						type: "attempt-patched",
-						itemId,
-						attemptId: interruptedAttempt.id,
-						patch: { status: "failed", endedAt: at, error: crashError },
-					});
-					current = this.requireSnapshot();
-					item = current.items.find((entry) => entry.id === itemId)!;
-				}
-				const attemptsInBudget = item.attempts.length - (item.retryBudgetStartAttempt ?? 0);
-				const canRetry = pendingReviewAttemptId ? nextReviewRecoveryCount <= maxRetries : attemptsInBudget <= maxRetries;
-				const settledCrashError = canRetry ? crashError : {
-					...crashError,
-					message: pendingReviewAttemptId
-						? `监督复核连续中断：首次复核和 ${maxRetries} 次自动恢复已全部失败，worker 结果已保留`
-						: `worker 在第 ${attemptsInBudget} 次尝试中断，${maxRetries} 次自动重试已用尽`,
-				};
-				const event: QueueEvent = {
+			const current = this.requireSnapshot();
+			const item = current.items.find((entry) => entry.id === itemId);
+			if (!item) throw new Error(`找不到 Item：${itemId}`);
+			if (item.status !== "dispatching") return clone(item);
+			// 结果不确定时，无论用户是否恰好正在取消 pending，都必须保留
+			// 一个可人工重试的 needs_attention 状态；进入 cancelled 会让
+			// ambiguous 永久无解，并可能在重试时重复发送同一条消息。
+			const shouldBlockQueue = error.ambiguous === true;
+			return this.commitSync({
+				seq: current.seq + 1,
+				at: error.occurredAt,
+				type: "dispatch-failed",
+				itemId,
+				expectedVersion: item.version,
+				error,
+				...(shouldBlockQueue ? {
+					blockQueue: {
+						state: "needs_attention" as const,
+						pausedReason: "派发结果不确定；已停止本队列继续派发，防止重复发送同一条消息",
+					},
+				} : {}),
+			}).items.find((entry) => entry.id === itemId)!;
+		});
+	}
+
+	retryDispatch(itemId: string): Promise<QueueItem> {
+		return this.enqueue(() => {
+			const current = this.requireSnapshot();
+			const item = current.items.find((entry) => entry.id === itemId);
+			if (!item || item.status !== "dispatch_failed") throw new Error("只有派发失败的消息可以重试派发");
+			return this.commitSync({
+				seq: current.seq + 1,
+				at: new Date().toISOString(),
+				type: "item-patched",
+				itemId,
+				expectedVersion: item.version,
+				patch: { status: "pending", lastError: undefined, dispatchStartedAt: undefined },
+			}).items.find((entry) => entry.id === itemId)!;
+		});
+	}
+
+	/** 仅供重启证据对账：原 session 已明确停止且没有形成任何 transcript。 */
+	reopenDispatchedAfterRestart(itemId: string, sessionId: string): Promise<QueueItem> {
+		assertSafeId(sessionId, "sessionId");
+		return this.enqueue(() => {
+			const current = this.requireSnapshot();
+			const item = current.items.find((entry) => entry.id === itemId);
+			if (!item || item.status !== "dispatched" || item.sessionId !== sessionId) {
+				throw new Error("只有证据匹配的已派发会话可以在重启后恢复");
+			}
+			return this.commitSync({
+				seq: current.seq + 1,
+				at: new Date().toISOString(),
+				type: "item-patched",
+				itemId,
+				expectedVersion: item.version,
+				patch: {
+					status: "pending",
+					sessionId: undefined,
+					acceptedAt: undefined,
+					dispatchStartedAt: undefined,
+					lastError: undefined,
+				},
+			}).items.find((entry) => entry.id === itemId)!;
+		});
+	}
+
+	cancelPending(): Promise<number> {
+		return this.enqueue(() => {
+			let cancelled = 0;
+			for (const itemId of this.requireSnapshot().items.filter((item) => item.status === "pending").map((item) => item.id)) {
+				const current = this.requireSnapshot();
+				const item = current.items.find((entry) => entry.id === itemId)!;
+				this.commitSync({
 					seq: current.seq + 1,
-					at,
+					at: new Date().toISOString(),
 					type: "item-patched",
 					itemId,
 					expectedVersion: item.version,
-					patch: {
-						status: canRetry ? "retry_wait" : "blocked",
-						leaseOwner: undefined,
-						leaseUntil: undefined,
-						nextAttemptAt: canRetry ? at : undefined,
-						lastError: settledCrashError,
-						...(pendingReviewAttemptId ? { pendingReviewAttemptId } : {}),
-						...(pendingReviewAttemptId ? { reviewRecoveryCount: nextReviewRecoveryCount } : {}),
-					},
-				};
-				this.commitSync(event);
-				count++;
+					patch: { status: "cancelled" },
+				});
+				cancelled++;
 			}
-			return count;
+			return cancelled;
 		});
 	}
 
-	writeAttemptArtifact(itemId: string, attemptId: string, name: "result" | "validation" | "review", value: unknown): string {
-		assertSafeId(itemId, "itemId");
-		assertSafeId(attemptId, "attemptId");
-		const relative = join("items", itemId, "attempts", attemptId, `${name}.json`);
-		atomicWriteJson(join(this.dir, relative), value);
-		return relative;
-	}
-
-	readAttemptArtifact<T = unknown>(itemId: string, attemptId: string, name: "result" | "validation" | "review"): T {
-		assertSafeId(itemId, "itemId");
-		assertSafeId(attemptId, "attemptId");
-		const item = this.requireSnapshot().items.find((entry) => entry.id === itemId);
-		const attempt = item?.attempts.find((entry) => entry.id === attemptId);
-		if (!item || !attempt) throw new Error(`找不到 Attempt：${itemId}/${attemptId}`);
-		const ref = name === "result" ? attempt.resultRef : name === "validation" ? attempt.validationRef : attempt.reviewRef;
-		if (!ref) throw new Error(`Attempt ${attemptId} 缺少 ${name} 产物`);
-		return JSON.parse(readFileSync(join(this.dir, ref), "utf8")) as T;
+	/** 应用重启后不猜测半途派发结果；保留同一 correlationId 供人工安全重试。 */
+	recoverAfterRestart(): Promise<number> {
+		return this.enqueue(() => {
+			let recovered = 0;
+			const wasCancelling = this.requireSnapshot().state === "cancelling";
+			for (const itemId of this.requireSnapshot().items.filter((item) => item.status === "dispatching").map((item) => item.id)) {
+				const current = this.requireSnapshot();
+				const item = current.items.find((entry) => entry.id === itemId)!;
+				const occurredAt = new Date().toISOString();
+				this.commitSync({
+					seq: current.seq + 1,
+					at: occurredAt,
+					type: "dispatch-failed",
+					itemId,
+					expectedVersion: item.version,
+					error: {
+						message: "应用在派发确认落盘前中断；请用同一关联键重试，普通会话模块会先核对既有会话",
+						occurredAt,
+						ambiguous: true,
+					},
+					blockQueue: {
+						state: "needs_attention" as const,
+						pausedReason: "应用曾在派发确认落盘前中断；已停止自动重发",
+					},
+				});
+				recovered++;
+			}
+			let snapshot = this.requireSnapshot();
+			if (wasCancelling) {
+				for (const itemId of this.requireSnapshot().items.filter((item) => item.status === "pending").map((item) => item.id)) {
+					snapshot = this.requireSnapshot();
+					const item = snapshot.items.find((entry) => entry.id === itemId)!;
+					this.commitSync({
+						seq: snapshot.seq + 1,
+						at: new Date().toISOString(),
+						type: "item-patched",
+						itemId,
+						expectedVersion: item.version,
+						patch: { status: "cancelled" },
+					});
+				}
+				snapshot = this.requireSnapshot();
+				const hasAmbiguousFailure = snapshot.items.some((item) => item.status === "dispatch_failed" && item.lastError?.ambiguous);
+				this.commitSync({
+					seq: snapshot.seq + 1,
+					at: new Date().toISOString(),
+					type: "queue-patched",
+					patch: hasAmbiguousFailure
+						? { state: "needs_attention", pausedReason: "未派发消息已取消；仍有派发结果不确定项需要核对或重试" }
+						: { state: "cancelled", pausedReason: "未派发消息已取消；已创建的会话不受影响" },
+				});
+			} else {
+				snapshot = this.requireSnapshot();
+				const legacyCancelledAmbiguous = snapshot.state === "cancelled"
+					&& snapshot.items.some((item) => item.status === "dispatch_failed" && item.lastError?.ambiguous);
+				if (legacyCancelledAmbiguous) {
+					this.commitSync({
+						seq: snapshot.seq + 1,
+						at: new Date().toISOString(),
+						type: "queue-patched",
+						patch: { state: "needs_attention", pausedReason: "发现旧版取消队列中仍有派发结果不确定项；请核对或重试" },
+					});
+					snapshot = this.requireSnapshot();
+				}
+				const dispatchedWithRecoveredPending = snapshot.state === "dispatched"
+					&& snapshot.items.some((item) => item.status === "pending");
+				if (!["dispatching", "paused", "needs_attention"].includes(snapshot.state) && !dispatchedWithRecoveredPending) return recovered;
+				const stats = queueStats(snapshot);
+				const hasAmbiguousFailure = snapshot.items.some((item) => item.status === "dispatch_failed" && item.lastError?.ambiguous);
+				const state: QueueState = hasAmbiguousFailure
+					? "needs_attention"
+					: stats.pending > 0
+						? "paused"
+						: stats.dispatchFailed > 0
+							? "needs_attention"
+						: "dispatched";
+				if (state !== snapshot.state) {
+					this.commitSync({
+						seq: snapshot.seq + 1,
+						at: new Date().toISOString(),
+						type: "queue-patched",
+						patch: {
+							state,
+							pausedReason: state === "paused"
+								? "应用曾中断；未确认的派发已停止自动重发"
+								: state === "needs_attention"
+									? "存在派发失败项；不会自动重发"
+									: undefined,
+						},
+					});
+				}
+			}
+			return recovered;
+		});
 	}
 
 	/** 测试和明确删除草稿时使用；运行中的队列不应调用。 */

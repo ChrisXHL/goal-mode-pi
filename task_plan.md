@@ -1,67 +1,46 @@
-# Task Plan: 队列化任务与可选子会话并行
+# Task Plan：队列与普通会话解耦
 
 ## Goal
-把大型同构任务拆成彼此隔离的单条 prompt，默认顺序执行，用户可显式开启 2-4 个子会话并行；目标、要求、Skill、验收证据和重启进度均不丢失。
 
-## Current Phase
-Phase 7（实施与验证完成）
+把队列收缩为可插拔的消息派发模块：每个 Item 只创建一个新的普通会话并发送一条消息，之后的执行、监督和恢复全部归普通会话模块。
 
-## Phases
+## Status
 
-### Phase 1: 架构与状态机
-- [x] 定义 QueueContract、QueueItem、Attempt、租约和合法状态迁移
-- [x] 采用 JSONL 事件日志 + 原子快照 + Item 独立输入/产物目录
-- [x] progressive plan 管阶段，Queue 管同构记录
+实施与回归全部完成。
 
-### Phase 2: 隔离 Worker 与验收
-- [x] 每个 Item 使用全新 Pi RPC session，只注入当前输入和不可变合同
-- [x] 保留正常 Skill/extension/computer use，禁止 worker 递归创建队列
-- [x] 结构化结果、合同/输入/Skill 哈希、确定性校验和轻量语义复核
+## Work
 
-### Phase 3: 调度、恢复与限流
-- [x] 服务端拥有 coordinator，页面关闭不终止任务
-- [x] 默认串行，用户开关控制 2-4 并发
-- [x] 429 全局冷却、降并发到 1、指数退避和渐进恢复
-- [x] 暂停（收尾/立即）、恢复、取消、重试、人工放行
-- [x] 应用重启按项目懒恢复，避免冷启动扫描所有队列
+- [x] 盘点旧队列、普通会话协议和状态耦合点
+- [x] 将 QueueStore 收缩为消息与派发状态持久化
+- [x] 定义可替换的 `SessionLauncher` 接口
+- [x] 用普通 `/pty` 协议实现可靠的会话创建与首条消息交接
+- [x] 用稳定 correlation、会话 ID、输入 ID、回执和 transcript 对账保证幂等
+- [x] 将 Coordinator 收缩为领取 Item 和调用 Launcher
+- [x] 删除 QueueWorker、Reviewer、Validator 和 ProviderLimiter
+- [x] 重写 Queue API、SSE、项目页状态与操作
+- [x] 旧 schema v1 队列只读隔离，不做有损迁移
+- [x] 增加 Store、Coordinator、Launcher、API、Builder 和 UI 回归测试
+- [x] 修复首次监督提示缺失总目标锚点的全量回归
+- [x] 完成最后一次全量测试与差异检查
 
-### Phase 4: 自动队列决策
-- [x] 执行端注册 `create_work_queue`
-- [x] 自动冻结用户主目标、全部要求和引用 Skill
-- [x] 监督端区分“阶段”和“记录”，不能抽样后宣布整批完成
+## Key decisions
 
-### Phase 5: API 与界面
-- [x] 队列创建、列表、分页详情和全部控制 API
-- [x] 项目页创建表单、进度、配置/实际并发、冷却提示、条目处理
-- [x] SSE 只广播摘要；完整明细按需分页，避免 O(n²) 页面流量
-
-### Phase 6: 自动化验证
-- [x] 500 Item 事件重放、领取隔离、租约恢复
-- [x] 40 Item 受控并发、自动重试、立即暂停、waive 收口
-- [x] Queue Worker 合同/Skill/结构化结果验证
-- [x] Queue API 懒恢复、创建、分页、并发切换和取消
-- [x] 真实浏览器创建与展开队列
-
-### Phase 7: 回归交付
-- [x] TypeScript 类型检查
-- [x] 统一 `npm test`，覆盖全部既有和新增回归
-- [x] 空会话复用、历史命名、Esc、Shift+Enter、文件拖入和上下文合同仍通过
-- [x] 废弃固定“监督重做 4 轮后停手”；默认持续推进，仅保留显式预算开关
-
-## Decisions
-
-| Decision | Rationale |
+| Decision | Reason |
 |---|---|
-| 一条记录 = 一个 Item = 一个新 session | 从结构上阻断记忆串线 |
-| QueueContract 不可变并带哈希 | 长时间运行、压缩和重试后仍遵守原目标/Skill |
-| 并发由用户显式开启 | 控制费用、429 和外部写冲突风险 |
-| 服务端协调器 + 租约 | 页面刷新、应用中断后可恢复 |
-| 确定性校验先于语义监督 | 少一次不必要模型调用，仍保留复杂判断 |
-| SSE 摘要 + 明细分页 | 几百条运行时不拖慢历史/项目页刷新 |
+| 队列终点是 `dispatched` | 队列只证明消息已交给普通会话，不判断任务结果 |
+| `SessionLauncher` 是唯一连接面 | 队列和会话可分别替换、测试和演进 |
+| ACK 后还要核对 transcript | 避免把只到达传输层的消息误报为成功 |
+| 发送前持久化 `sending` 边界 | ACK 丢失或进程崩溃后只对账，不冒险重送 |
+| 不确定交接不自动重试 | 防止同一消息创建或发送两次 |
+| 停止/取消不杀普通会话 | 会话一旦接管，就脱离队列生命周期 |
+| v1 队列不自动迁移 | 旧状态代表任务执行，新状态只代表消息派发，两者不可等价转换 |
 
 ## Verification
+
 - `npm run typecheck`
-- `npm test`
 - `npm run test:queue`
-- Queue API 集成冒烟
-- Playwright/Chrome 项目页真实交互
+- `npm test`
+- `node --check renderer/app.js`
+- `git diff --check`
+
+结果：typecheck 通过，Queue 6/6，全量 45/45，JS 语法与 diff 检查通过。

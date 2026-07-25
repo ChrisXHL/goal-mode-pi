@@ -57,6 +57,12 @@
   .top .cwd { color: var(--t3); font-size: 11.5px; font-family: var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
   .top .rechoose { color: var(--t3); font-size: 12px; cursor: pointer; }
   .top .rechoose:hover { color: var(--t1); }
+  .queue-return { min-height: 32px; display: inline-flex; align-items: center; gap: 6px; color: var(--t2); background: transparent;
+                  border: 1px solid var(--line); border-radius: var(--pill); padding: 5px 11px; font-size: 11.5px; }
+  .queue-return[hidden] { display: none; }
+  .queue-return:hover { color: var(--t1); border-color: var(--t3); background: var(--raised); }
+  .queue-return:active { transform: translateY(1px); }
+  .queue-return:focus-visible, .queue-context-back:focus-visible, .queue-context-controls .batch-btn:focus-visible { outline: 2px solid var(--t2); outline-offset: 2px; }
   .top-right { display: flex; align-items: center; gap: 14px; -webkit-app-region: no-drag; }
   .top .life { display: flex; align-items: center; gap: 8px; color: var(--t2); font-size: 12px; white-space: nowrap; }
   .top .life::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--t4); }
@@ -68,6 +74,27 @@
   .thread-frames.active { display: block; }
   .thread-frame { width: 100%; height: 100%; border: 0; background: var(--bg); display: none; }
   .thread-frame.active { display: block; }
+  .queue-context-view { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; background: var(--bg); }
+  .queue-context-view[hidden] { display: none; }
+  .queue-context-shell { width: min(820px, calc(100% - 48px)); margin: 0 auto; padding: clamp(26px, 5vw, 64px) 0 72px; }
+  .queue-context-back { min-height: 32px; color: var(--t3); background: transparent; border: 0; padding: 4px 0; font-size: 12px; }
+  .queue-context-back:hover { color: var(--t1); }
+  .queue-context-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 18px; margin: 22px 0 24px; }
+  .queue-context-kicker { color: var(--t4); font-size: 10.5px; font-weight: 600; letter-spacing: .7px; text-transform: uppercase; }
+  .queue-context-title { margin: 4px 0 0; color: var(--t1); font-size: clamp(24px, 3.2vw, 36px); line-height: 1.16; letter-spacing: -.7px; }
+  .queue-context-state { align-self: center; color: var(--t2); border: 1px solid var(--line); border-radius: var(--pill); padding: 5px 10px; font-size: 11px; white-space: nowrap; }
+  .queue-context-body { min-height: 160px; }
+  .queue-context-card { border-top: 1px solid var(--line); padding-top: 18px; }
+  .queue-context-meta { display: flex; flex-wrap: wrap; gap: 8px 18px; color: var(--t3); font-size: 11.5px; margin-bottom: 14px; }
+  .queue-context-controls { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 26px; }
+  .queue-origin-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; align-items: center;
+                       border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); padding: 15px 0; scroll-margin-block: 30px; }
+  .queue-origin-label { color: var(--t4); font-size: 10.5px; letter-spacing: .4px; }
+  .queue-origin-key { color: var(--t1); font-size: 13px; margin-top: 3px; overflow-wrap: anywhere; }
+  .queue-origin-status { color: var(--t2); font-size: 11.5px; white-space: nowrap; }
+  .queue-origin-error { grid-column: 1 / -1; color: #ff8b8b; font-size: 11.5px; line-height: 1.6; }
+  .queue-context-note { color: var(--t4); font-size: 11.5px; line-height: 1.7; margin-top: 14px; }
+  .queue-context-error { color: #ff8b8b; border-top: 1px solid var(--line); padding-top: 16px; font-size: 12px; }
   body.embedded .top, body.embedded .side { display: none; }
   body.embedded .shell { flex: 1; }
   body.embedded .content { width: 100%; }
@@ -149,44 +176,81 @@
   .h-item .t { flex: none; color: var(--t4); font-size: 11px; font-variant-numeric: tabular-nums; }
   .hist-empty { color: var(--t4); font-size: 12.5px; line-height: 1.7; }
 
-  /* —— 大任务队列：一条记录就是一个独立 prompt，可暂停、续跑、人工处理异常 —— */
+  /* —— 会话派发队列：只创建普通会话并发送首条消息 —— */
   .batch-section { margin: 0 0 30px; }
   .batch-h { display: flex; align-items: center; justify-content: space-between; color: var(--t3); font-size: 11px; font-weight: 600; letter-spacing: .5px; margin-bottom: 10px; }
   .batch-h button, .batch-btn { background: transparent; color: var(--t2); border: 1px solid var(--line); border-radius: var(--pill); padding: 5px 11px; font-size: 11.5px; }
   .batch-h button:hover, .batch-btn:hover { color: var(--t1); border-color: var(--t3); background: var(--raised); }
   .batch-btn.danger:hover { color: #ff8b8b; border-color: rgba(255,107,107,.5); }
-  .batch-create { display: grid; gap: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r2); padding: 14px; margin-bottom: 10px; }
+  .batch-create { display: grid; gap: 15px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r2); padding: 16px; margin-bottom: 10px; }
   .batch-create[hidden] { display: none; }
-  .batch-create input[type="text"], .batch-create input[type="number"], .batch-create textarea, .batch-create select { width: 100%; color: var(--t1); background: var(--input); border: 1px solid var(--line); border-radius: var(--r1); padding: 8px 10px; font: 12px/1.55 var(--sans); outline: none; }
-  .batch-create textarea { resize: vertical; min-height: 66px; }
-  .batch-create #queueItems { min-height: 104px; font-family: var(--mono); font-size: 11.5px; }
-  .batch-create input:focus, .batch-create textarea:focus, .batch-create select:focus { border-color: var(--t3); }
-  .batch-create label { display: grid; gap: 5px; color: var(--t3); font-size: 11.5px; }
-  .batch-create .batch-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .batch-create .batch-check { display: flex; align-items: center; gap: 7px; color: var(--t2); }
+  .batch-create textarea { width: 100%; min-height: 118px; resize: vertical; color: var(--t1); background: var(--input); border: 1px solid var(--line); border-radius: var(--r1); padding: 11px 12px; font: 12.5px/1.65 var(--sans); outline: none; }
+  .batch-create textarea:focus { border-color: var(--t3); }
+  .batch-create label, .queue-prompt-label { color: var(--t3); font-size: 11.5px; }
+  .queue-prompt-editor { display: grid; gap: 7px; position: relative; }
+  .queue-prompt-tools { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .queue-prompt-tools .batch-btn { padding: 4px 9px; }
+  .queue-file-trigger { position: relative; overflow: hidden; display: inline-flex; align-items: center; cursor: pointer; }
+  .queue-file-trigger input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
+  .queue-file-trigger:has(input:focus-visible) { outline: 2px solid var(--t2); outline-offset: 2px; }
+  .queue-file-state { flex: 1; min-width: 150px; color: var(--t4); font-size: 10.8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+  .queue-prompt-note { color: var(--t4); font-size: 10.8px; line-height: 1.55; }
+  .queue-skill-menu { border-top: 1px solid var(--line-soft); padding-top: 7px; }
+  .queue-skill-menu[hidden] { display: none; }
+  .queue-skill-search { position: relative; margin: 0 4px 6px; }
+  .queue-skill-search::before { content: "⌕"; position: absolute; left: 9px; top: 50%; translate: 0 -52%; color: var(--t4); font-size: 15px; pointer-events: none; }
+  .queue-skill-search input { width: 100%; height: 31px; color: var(--t1); background: var(--input); border: 1px solid var(--line); border-radius: var(--r1); padding: 0 10px 0 29px; font: 11.5px var(--sans); outline: none; }
+  .queue-skill-search input:focus { border-color: var(--t3); }
+  .queue-skill-results { max-height: 208px; overflow-y: auto; }
+  .queue-skill-option { width: 100%; display: grid; grid-template-columns: minmax(120px, .7fr) minmax(0, 1.3fr); gap: 12px; text-align: left; color: var(--t2); background: transparent; border: 0; border-radius: var(--r1); padding: 7px 8px; }
+  .queue-skill-option:hover, .queue-skill-option:focus-visible { color: var(--t1); background: var(--raised); outline: none; }
+  .queue-skill-option strong { font-size: 11.5px; font-weight: 600; overflow-wrap: anywhere; }
+  .queue-skill-option span { color: var(--t4); font-size: 10.8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .queue-skill-empty { color: var(--t4); font-size: 11px; padding: 8px; }
+  .batch-concurrency { display: flex; align-items: center; justify-content: space-between; gap: 20px; border-top: 1px solid var(--line-soft); padding-top: 13px; }
+  .batch-concurrency-copy { display: grid; gap: 2px; color: var(--t3); font-size: 11.5px; }
+  .batch-concurrency-copy small { color: var(--t4); font-size: 10.8px; }
+  .batch-concurrency-control { display: flex; align-items: center; gap: 10px; min-width: 190px; }
+  #queueConcurrency { flex: 1; accent-color: var(--t1); }
+  #queueConcurrencyValue { width: 28px; color: var(--t1); font-size: 13px; font-variant-numeric: tabular-nums; text-align: right; }
   .batch-create .batch-actions { display: flex; gap: 8px; justify-content: flex-end; }
-  .batch-create .batch-error { color: #ff8b8b; font-size: 11.5px; min-height: 0; }
+  .batch-create .batch-error, .batch-list > .batch-error { color: #ff8b8b; font-size: 11.5px; min-height: 0; }
   .batch-list { display: flex; flex-direction: column; gap: 8px; }
   .batch-empty { color: var(--t4); font-size: 12px; }
   .batch-card { background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--r2); padding: 12px 14px; }
-  .batch-card.running, .batch-card.needs_attention { border-color: var(--line); }
+  .batch-card.dispatching, .batch-card.needs_attention { border-color: var(--line); }
   .batch-top { display: flex; align-items: baseline; gap: 10px; }
   .batch-title { flex: 1; min-width: 0; color: var(--t1); font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .batch-state { color: var(--t3); font-size: 11px; white-space: nowrap; }
-  .batch-state.running { color: var(--t1); }
+  .batch-state.dispatching { color: var(--t1); }
   .batch-meta { display: flex; flex-wrap: wrap; gap: 7px 14px; color: var(--t4); font-size: 11px; margin: 7px 0 8px; }
+  .batch-reason { color: var(--t3); background: var(--raised); border-radius: var(--r1); font-size: 11px; line-height: 1.55; margin: 0 0 9px; padding: 6px 8px; }
   .batch-progress { height: 4px; background: var(--line); border-radius: var(--pill); overflow: hidden; }
   .batch-progress i { display: block; height: 100%; background: var(--t2); border-radius: var(--pill); transition: width .35s var(--ease); }
   .batch-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 10px; }
   .batch-controls .parallel { display: flex; align-items: center; gap: 5px; margin-left: auto; color: var(--t3); font-size: 11px; }
   .batch-controls select { color: var(--t2); background: var(--input); border: 1px solid var(--line); border-radius: var(--r1); padding: 4px 5px; font-size: 11px; }
+  .batch-editor { display: grid; gap: 11px; border-top: 1px solid var(--line-soft); margin-top: 11px; padding-top: 11px; }
+  .batch-editor-grid { display: grid; grid-template-columns: minmax(0, 1fr) 130px; gap: 10px; }
+  .batch-editor-field { display: grid; gap: 5px; color: var(--t3); font-size: 10.8px; }
+  .batch-editor input, .batch-editor select, .batch-item-editor textarea { width: 100%; color: var(--t1); background: var(--input); border: 1px solid var(--line); border-radius: var(--r1); outline: none; }
+  .batch-editor input, .batch-editor select { height: 33px; padding: 0 9px; font: 11.5px var(--sans); }
+  .batch-editor textarea { width: 100%; min-height: 82px; resize: vertical; color: var(--t1); background: var(--input); border: 1px solid var(--line); border-radius: var(--r1); padding: 9px 10px; font: 11.5px/1.6 var(--sans); outline: none; }
+  .batch-editor input:focus, .batch-editor select:focus, .batch-editor textarea:focus, .batch-item-editor textarea:focus { border-color: var(--t3); }
+  .batch-editor-note { color: var(--t4); font-size: 10.8px; line-height: 1.55; }
+  .batch-editor-actions, .batch-item-editor-actions { display: flex; justify-content: flex-end; gap: 7px; }
+  .batch-editor-error { color: #ff8b8b; font-size: 10.8px; }
   .batch-detail { border-top: 1px solid var(--line-soft); margin-top: 10px; padding-top: 8px; display: flex; flex-direction: column; gap: 5px; }
   .batch-item { display: flex; align-items: center; gap: 8px; color: var(--t3); font-size: 11.5px; padding: 5px 0; }
   .batch-item .item-key { flex: 1; min-width: 0; color: var(--t2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .batch-item .item-status { flex: none; color: var(--t4); }
-  .batch-item.blocked .item-status { color: #ff8b8b; }
-  .batch-item.verified .item-status { color: var(--t2); }
+  .batch-item.dispatch_failed .item-status { color: #ff8b8b; }
+  .batch-item.dispatched .item-status { color: var(--t2); }
   .batch-item .batch-btn { padding: 3px 8px; font-size: 10.5px; }
+  .batch-item-editor { display: grid; gap: 8px; background: var(--raised); border-radius: var(--r1); padding: 9px; }
+  .batch-item-editor textarea { min-height: 180px; resize: vertical; padding: 9px 10px; font: 11.5px/1.6 var(--mono); }
+  .batch-item-editor-head { display: flex; align-items: center; gap: 8px; color: var(--t3); font-size: 10.8px; }
+  .batch-item-editor-head strong { flex: 1; min-width: 0; color: var(--t2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .batch-more { color: var(--t4); font-size: 11px; padding-top: 4px; }
 
   /* —— 运行视图 —— */
@@ -199,10 +263,29 @@
   #paneDrag:hover, #paneDrag.dragging { background: var(--t3); }
   body.resizing-panes { cursor: col-resize; user-select: none; }
   .pane > .label { color: var(--t3); font-size: 11px; font-weight: 500; letter-spacing: .4px; padding: 11px 18px 10px; border-bottom: 1px solid var(--line-soft); }
+  .exec-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .transcript-toggle { appearance: none; border: 1px solid var(--line); border-radius: 999px; background: var(--raised);
+                       color: var(--t2); font: inherit; padding: 3px 9px; cursor: pointer; }
+  .transcript-toggle:hover { color: var(--t1); border-color: var(--t4); }
   /* 终端容器：Codex 式干净卡面，圆角内嵌，留白呼吸 */
   .term-wrap { flex: 1; min-height: 0; min-width: 0; position: relative; padding: 12px 14px; }
   #term { position: absolute; inset: 12px 14px; overflow: hidden; background: var(--bg); border-radius: var(--r1); }
   #term[hidden] { display: none; }
+  .executor-transcript { position: absolute; inset: 12px 14px; z-index: 6; display: flex; flex-direction: column;
+                         min-height: 0; overflow: hidden; background: var(--bg); border: 1px solid var(--line);
+                         border-radius: var(--r1); box-shadow: 0 12px 40px rgba(0,0,0,.16); }
+  .executor-transcript[hidden] { display: none; }
+  .executor-transcript-head { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+                              padding: 10px 12px; border-bottom: 1px solid var(--line-soft); color: var(--t3); font-size: 11px; }
+  .executor-transcript-body { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .executor-message { border: 1px solid var(--line-soft); border-radius: var(--r2); padding: 10px 11px; background: var(--panel); }
+  .executor-message.user { border-left: 2px solid var(--t2); }
+  .executor-message-role { color: var(--t4); font-size: 10.5px; margin-bottom: 5px; }
+  .executor-message-text { color: var(--t1); font-size: 12px; line-height: 1.62; white-space: pre-wrap; word-break: break-word; }
+  .executor-message-tools { color: var(--t4); font-size: 10.5px; margin-top: 6px; }
+  .executor-transcript-empty { margin: auto; color: var(--t4); font-size: 12px; }
+  .executor-transcript-more { align-self: center; appearance: none; border: 1px solid var(--line); border-radius: 999px;
+                              background: var(--raised); color: var(--t2); font-size: 11px; padding: 5px 11px; cursor: pointer; }
   .xterm, .xterm-viewport { background: transparent !important; }
   /* 启动遮罩：把 pi 冷启动那坨噪音藏在优雅的加载态后面，就绪后淡出露出干净提示符 */
   .term-boot { position: absolute; inset: 12px 14px; background: var(--bg); border-radius: var(--r1);
@@ -223,6 +306,8 @@
   .suggest { color: var(--t1); font-size: 13px; line-height: 1.62; background: var(--raised); border: 1px solid var(--line);
              border-left: 2px solid var(--t2); border-radius: var(--r2); padding: 11px 13px; }
   .suggest b { display: block; color: var(--t3); font-size: 10.5px; font-weight: 600; letter-spacing: .6px; text-transform: uppercase; margin-bottom: 5px; }
+  .suggest-line, .suggest-step { margin-top: 5px; }
+  .suggest-step { padding-left: 2px; }
   .thinking-card { color: var(--t2); font-size: 12px; line-height: 1.55; background: var(--raised); border: 1px solid var(--line);
                    border-radius: var(--r2); overflow: hidden; flex: 0 0 auto; }
   .thinking-card > summary { cursor: pointer; padding: 9px 12px; color: var(--t1); font-size: 12.5px; font-weight: 550;
@@ -269,7 +354,7 @@
 </head>
 <body>
   <div class="top">
-    <span class="brand"><span class="name">goal-mode-pi</span><span class="cwd" id="cwd"></span><span class="rechoose" id="rechoose" hidden>结束，回项目</span></span>
+    <span class="brand"><span class="name">goal-mode-pi</span><span class="cwd" id="cwd"></span><button type="button" class="queue-return" id="queueReturn" aria-controls="queueContextView" hidden>← 返回队列</button><span class="rechoose" id="rechoose" hidden>结束，回项目</span></span>
     <span class="top-right">
       <span class="life" id="life">选个项目开始</span>
       <button id="themeBtn" title="切换主题">◐</button>
@@ -298,34 +383,29 @@
           </div>
           <div class="hint">让它自己干 — 自己找活、做、检查，做完给你过目　·　我自己来 — 你亲自上，AI 在旁边把关</div>
           <section class="batch-section">
-            <div class="batch-h"><span>批处理队列</span><button id="newQueueBtn">＋ 新建队列</button></div>
+            <div class="batch-h"><span>会话派发队列</span><button id="newQueueBtn">＋ 新建队列</button></div>
             <div class="batch-create" id="queueCreate" hidden>
-              <label>队列名称<input type="text" id="queueTitle" placeholder="例如：逐条核对产品数据" /></label>
-              <label>这一批最终要达到什么结果<textarea id="queueGoal" placeholder="写清完成标准；每一条都会带着这个目标独立执行。"></textarea></label>
-              <label>每条记录怎么处理<textarea id="queuePrompt" placeholder="例如：核对当前记录所有字段，只用可追溯来源；需要写回时必须读后校验。"></textarea></label>
-              <label>待处理记录<textarea id="queueItems" placeholder="每行一条记录；或粘贴 JSON 数组（对象会完整保留）。"></textarea></label>
-              <div class="batch-options">
-                <label>AI 复核
-                  <select id="queueReview"><option value="when_needed">有疑点时复核</option><option value="always">每条都复核</option><option value="never">不做语义复核</option></select>
-                </label>
-                <label>最大并发
-                  <select id="queueConcurrency"><option value="2">2 个子会话</option><option value="3">3 个子会话</option><option value="4">4 个子会话</option></select>
-                </label>
+              <div class="queue-prompt-editor">
+                <label class="queue-prompt-label" for="queuePrompt">Prompt</label>
+                <textarea id="queuePrompt" placeholder="例如：使用 @roboatlas-api 核对 {{表格队列}}，只保留有来源支持的字段。" aria-describedby="queuePromptHelp"></textarea>
+                <div class="queue-prompt-tools" id="queuePromptHelp">
+                  <label class="batch-btn queue-file-trigger">＋ 表格<input type="file" id="queueSpreadsheet" accept=".xlsx,.csv" /></label>
+                  <button class="batch-btn" id="insertTableQueue" type="button">＋ 插入当前行</button>
+                  <button class="batch-btn" id="queueMentionSkill" type="button" aria-haspopup="listbox" aria-expanded="false">@ Skill</button>
+                  <span class="queue-file-state" id="queueSpreadsheetHint">未选择表格 · .xlsx / .csv</span>
+                </div>
+                <div class="queue-prompt-note">每一行会创建一个普通会话；“当前行”只替换为该行数据。并发只统计本队列的未完成任务，手动任务和其他队列不计入。</div>
+                <div class="queue-skill-menu" id="queueSkillMenu" hidden>
+                  <div class="queue-skill-search"><input id="queueSkillSearch" type="search" placeholder="搜索 Skill 名称或用途" autocomplete="off" aria-label="搜索 Skill" /></div>
+                  <div class="queue-skill-results" id="queueSkillResults" role="listbox"></div>
+                </div>
               </div>
-              <div class="batch-options">
-                <label>语义重做预算
-                  <input type="number" id="queueSemanticRedos" min="0" step="1" value="1" title="结构或证据不达标时，每条自动重做几次" />
-                </label>
-                <label>瞬时错误重试预算
-                  <input type="number" id="queueTransientRetries" min="0" max="20" step="1" value="20" title="网络、5xx、429 等瞬时错误每条最多重试 20 次" />
-                </label>
+              <div class="batch-concurrency">
+                <div class="batch-concurrency-copy"><label for="queueConcurrency">本队列并发上限</label><small>本队列最多同时运行所选数量；其中一条明确收口后再派发下一条</small></div>
+                <div class="batch-concurrency-control"><input type="range" id="queueConcurrency" min="1" max="4" step="1" value="2" /><output id="queueConcurrencyValue" for="queueConcurrency">2</output></div>
               </div>
-              <label>单条超时（分钟，0 表示不限时）
-                <input type="number" id="queueItemTimeoutMinutes" min="0" step="1" value="0" />
-              </label>
-              <label class="batch-check"><input type="checkbox" id="queueParallel" /> 启用并行子会话（遇到 429 会自动降到 1）</label>
               <div class="batch-error" id="queueCreateError"></div>
-              <div class="batch-actions"><button class="batch-btn" id="queueCreateCancel">取消</button><button class="batch-btn" id="queueCreateSubmit">创建队列</button></div>
+              <div class="batch-actions"><button class="batch-btn" id="queueCreateCancel">取消</button><button class="batch-btn" id="queueCreateSubmit">创建并开始</button></div>
             </div>
             <div class="batch-list" id="projectQueues"></div>
           </section>
@@ -336,9 +416,20 @@
 
       <main id="runView" hidden>
         <section class="pane">
-          <div class="label" id="execLabel">AI 在干活 · 你随时能插手</div>
+          <div class="label exec-head">
+            <span id="execLabel">AI 在干活 · 你随时能插手</span>
+            <button id="executorTranscriptToggle" class="transcript-toggle" type="button" hidden>真实记录</button>
+          </div>
           <div class="term-wrap">
             <div id="term" hidden></div>
+            <section id="executorTranscript" class="executor-transcript" hidden>
+              <div class="executor-transcript-head">
+                <span id="executorTranscriptTitle">真实会话记录</span>
+                <button id="executorTranscriptClose" class="transcript-toggle" type="button">看实时终端</button>
+              </div>
+              <div id="executorTranscriptBody" class="executor-transcript-body"></div>
+              <button id="executorTranscriptEarlier" class="executor-transcript-more" type="button" hidden>加载更早记录</button>
+            </section>
             <div id="termBoot" class="term-boot" hidden>
               <div class="boot-dot"></div>
               <div class="boot-title">正在唤起 pi</div>
@@ -348,7 +439,7 @@
         </section>
         <div id="paneDrag" title="拖动调整宽度"></div>
         <section class="pane">
-          <div class="label">把关 · 帮你盯着，只看不动手</div>
+          <div class="label">代理 · 替你判断、下令、验收</div>
           <div class="feed" id="supFeed"></div>
         </section>
       </main>
@@ -366,6 +457,16 @@
       </div>
     </section>
     <div class="thread-frames" id="threadFrames"></div>
+    <section class="queue-context-view" id="queueContextView" hidden aria-labelledby="queueContextTitle">
+      <div class="queue-context-shell">
+        <button type="button" class="queue-context-back" id="queueContextBack">← 返回会话</button>
+        <header class="queue-context-head">
+          <div><div class="queue-context-kicker">来源队列</div><h1 class="queue-context-title" id="queueContextTitle">队列</h1></div>
+          <span class="queue-context-state" id="queueContextState"></span>
+        </header>
+        <div class="queue-context-body" id="queueContextBody" aria-live="polite"></div>
+      </div>
+    </section>
   </div>
 
   <script src="/vendor/xterm.js"></script>

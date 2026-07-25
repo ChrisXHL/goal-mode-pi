@@ -9,10 +9,12 @@ const ext = (await import(join(root, "src/thinking-chain-extension.ts"))).defaul
 const skillFile = join(tmpdir(), `gm-roboatlas-skill-${process.pid}.md`);
 writeFileSync(skillFile, "---\nname: roboatlas-api\ndescription: API skill\n---\n\n必须逐字段读回并验证。\n");
 const handlers = {}; const tools = new Map();
+const sentMessages = [];
 ext({
   on: (n, h) => (handlers[n] = h),
   registerTool: (t) => tools.set(t.name, t),
   getCommands: () => [{ name: "skill:roboatlas-api", source: "skill", sourceInfo: { path: skillFile } }],
+  sendMessage: (message, options) => sentMessages.push({ message, options }),
 });
 const tool = tools.get("think_map");
 const focus = tools.get("focus_step");
@@ -85,14 +87,14 @@ t("快照含验证与自动校验", snapshot.verification.length === 1 && snapsh
 
 // —— 上下文治理：65% 提前压缩，摘要必须保留当前 MVM ——
 let smallCompact = false;
-handlers.agent_end({}, {
+handlers.agent_settled({}, {
   getContextUsage: () => ({ tokens: 130000, contextWindow: 200000, percent: 65 }),
   sessionManager: { getEntries: () => [{ type: "message", content: "短会话" }] },
   compact: () => { smallCompact = true; },
 });
 t("系统提示占比高但会话太小时不压缩", smallCompact === false);
 let forkedHistoryCompact = false;
-handlers.agent_end({}, {
+handlers.agent_settled({}, {
   getContextUsage: () => ({ tokens: 130000, contextWindow: 200000, percent: 65 }),
   // 已放弃的旧分支可以很长，但 Pi 只会压缩 getBranch() 返回的当前路径。
   sessionManager: {
@@ -103,9 +105,21 @@ handlers.agent_end({}, {
 });
 await new Promise((resolve) => setTimeout(resolve, 250));
 t("旧分支再长也不误触发当前分支压缩", forkedHistoryCompact === false);
+const modelAwareEntries = Array.from({ length: 13 }, (_, i) => ({ type: "message", id: `budget-${i}`, parentId: i ? `budget-${i - 1}` : null, message: { role: "user", content: "x".repeat(7000) } }));
+handlers.turn_end({ message: { role: "assistant", stopReason: "toolUse" } }, {
+  model: { id: "ark-code-latest", contextWindow: 128000, maxTokens: 16384 },
+  getContextUsage: () => ({ tokens: 86239, contextWindow: 128000, percent: 67.37 }),
+  sessionManager: { getEntries: () => modelAwareEntries },
+});
+t("长工具链在当前模型安全线暂停新增工具", sentMessages.length === 1
+  && sentMessages[0].message.customType === "goal-mode-model-context-checkpoint"
+  && sentMessages[0].options.deliverAs === "steer");
+t("安全线提示使用当前模型预算", sentMessages[0].message.content.includes("ark-code-latest")
+  && sentMessages[0].message.content.includes("86239/128000"));
 let compactOpts = null;
 let idle = false;
-handlers.agent_end({}, {
+handlers.agent_settled({}, {
+  model: { id: "ark-code-latest", contextWindow: 128000, maxTokens: 16384 },
   getContextUsage: () => ({ tokens: 130000, contextWindow: 200000, percent: 65 }),
   // 13 条完整 Pi message：超过 keepRecentTokens，且至少留出一条旧消息可摘要。
   sessionManager: { getEntries: () => Array.from({ length: 13 }, (_, i) => ({ type: "message", id: String(i), parentId: i ? String(i - 1) : null, message: { role: "user", content: "x".repeat(7000) } })) },
@@ -113,7 +127,7 @@ handlers.agent_end({}, {
   hasPendingMessages: () => false,
   compact: (opts) => { compactOpts = opts; opts.onComplete({}); },
 });
-t("agent_end 回调栈内不直接压缩", compactOpts === null);
+t("agent_settled 回调栈内不直接压缩", compactOpts === null);
 idle = true;
 await new Promise((resolve) => setTimeout(resolve, 250));
 t("真正 idle 后触发上下文压缩", !!compactOpts);
@@ -130,7 +144,7 @@ handlers.input({ text: "标题改一下" });
 t("短反馈不重置", handlers.tool_call(bigDoc) === undefined);
 handlers.input({ text: "【监督要求重做｜第 1 轮】目标：补充数据来源" });
 t("监督指令不重置", handlers.tool_call(bigDoc) === undefined);
-handlers.agent_end({}, {
+handlers.agent_settled({}, {
   getContextUsage: () => ({ tokens: 1000, contextWindow: 200000, percent: 0.5 }),
   sessionManager: { getEntries: () => [] },
 });

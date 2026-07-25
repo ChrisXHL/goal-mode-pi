@@ -255,12 +255,11 @@ function patchCompactionMethods(AgentSession) {
 
 const enabled = process.env.GOAL_MODE_PI_RETRY_POLICY === "1";
 const forcedForTest = process.env.GOAL_MODE_PI_RETRY_POLICY_FORCE === "1";
-const queueWorker = process.env.GOAL_MODE_QUEUE_WORKER === "1";
 const entry = (process.argv[1] || "").replaceAll("\\", "/");
 const isPiEntry = /\/(?:node_modules\/\.bin\/pi|pi-coding-agent\/dist\/(?:cli|main)\.js)$/.test(entry);
 const interactiveRetry = (enabled && isPiEntry) || forcedForTest;
 
-if (interactiveRetry || queueWorker) {
+if (interactiveRetry) {
 	const { AgentSession, SettingsManager } = await import("@earendil-works/pi-coding-agent");
 	const providerMarker = Symbol.for("goal-mode-pi.provider-retry-disabled");
 	if (!SettingsManager[providerMarker]) {
@@ -275,23 +274,6 @@ if (interactiveRetry || queueWorker) {
 			};
 		};
 		Object.defineProperty(SettingsManager, providerMarker, { value: true });
-	}
-
-	if (queueWorker) {
-		const queueMarker = Symbol.for("goal-mode-pi.queue-worker-settings-installed");
-		if (!SettingsManager[queueMarker]) {
-			const prototype = SettingsManager.prototype;
-			const originalCompaction = prototype.getCompactionSettings;
-			prototype.getRetrySettings = function goalModeQueueRetrySettings() {
-				return { enabled: false, maxRetries: 0, baseDelayMs: 2_000 };
-			};
-			prototype.getRetryEnabled = function goalModeQueueRetryEnabled() { return false; };
-			prototype.getCompactionSettings = function goalModeQueueCompactionSettings() {
-				return { ...originalCompaction.call(this), enabled: false };
-			};
-			prototype.getCompactionEnabled = function goalModeQueueCompactionEnabled() { return false; };
-			Object.defineProperty(SettingsManager, queueMarker, { value: true });
-		}
 	}
 
 	const retrySettingsMarker = Symbol.for("goal-mode-pi.retry-settings-installed");

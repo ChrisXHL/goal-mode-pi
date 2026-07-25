@@ -121,7 +121,7 @@ class FakePty {
       return { pty, sessionDir: "/tmp/recovery-in-flight-test/session", sessionId: "in-flight-session" };
     },
   });
-  exec.pty.write("do work\r");
+  assert.equal(exec.pty.write("do work\r"), true);
   ptys[0].exit(9);
   await delay(6);
   assert.equal(ptys[1].writes.some((text) => text.includes("系统故障恢复")), true, "未完成 turn 必须从断点续跑");
@@ -130,6 +130,7 @@ class FakePty {
   await delay(6);
   assert.deepEqual(ptys[2].writes, [], "已完成 turn 后崩溃不得重放旧任务");
   exec.pty.kill();
+  assert.equal(exec.pty.write("must not be accepted\r"), false, "终态后的静默 write 不能让上层误回 ACK");
 }
 
 // WebSocket 断线换了新 wrapper 时，宿主转移的 in-flight 状态必须在同 session 中自动续跑。
@@ -148,6 +149,32 @@ class FakePty {
   await delay(2);
   assert.equal(ptys[0].writes.some((text) => text.includes("系统故障恢复")), true);
   exec.markStable();
+  exec.pty.kill();
+}
+
+// 恢复缓冲满时 write 会暂拒可靠帧；旧缓冲排空后必须主动通知宿主重试，
+// 不能让客户端和服务端互等下一帧而永久卡住。
+{
+  const ptys = [];
+  const exec = spawnRecoveringPiPty({
+    cwd: "/tmp/recovery-writable-notification-test",
+    initialPendingInput: "x".repeat(65_536),
+    resumeDelayMs: 1,
+    spawnFactory: () => {
+      const pty = new FakePty();
+      ptys.push(pty);
+      return { pty, sessionDir: "/tmp/recovery-writable-notification-test/session", sessionId: "writable-session" };
+    },
+  });
+  let writable = 0;
+  exec.pty.onWritable(() => { writable++; });
+  assert.equal(exec.pty.write("y"), false, "满缓冲不能 ACK 未接纳的新帧");
+  assert.equal(exec.pty.writeReliable("reliable"), false, "恢复期间的可靠帧不能复制进 PTY 内存缓冲并提前 ACK");
+  await delay(5);
+  assert.equal(writable, 1, "排空旧缓冲后必须主动唤醒可靠输入 drain");
+  assert.equal(exec.pty.write("y"), true);
+  assert.equal(exec.pty.writeReliable("reliable"), true);
+  assert.equal(ptys[0].writes.at(-1), "reliable");
   exec.pty.kill();
 }
 
@@ -173,6 +200,31 @@ class FakePty {
   assert.equal(ptys[1].writes.length, 2, "每个新进程只能提交一次恢复指令，缓冲输入必须是独立的第二次写入");
   assert.match(ptys[1].writes[0], /系统故障恢复/);
   assert.equal(ptys[1].writes[1], "follow-up typed while down\r", "用户 Enter 只能提交 follow-up，不能篡改恢复轮");
+  exec.pty.kill();
+}
+
+// 已写进旧 PTY、但尚未 Enter 的编辑态必须在进程/连接换代后恢复。
+{
+  const ptys = [];
+  const exec = spawnRecoveringPiPty({
+    cwd: "/tmp/recovery-editor-input-test",
+    restartBaseDelayMs: 1,
+    restartMaxDelayMs: 1,
+    resumeDelayMs: 0,
+    spawnFactory: (input) => {
+      const pty = new FakePty();
+      ptys.push(pty);
+      return { pty, sessionDir: "/tmp/recovery-editor-input-test/session", sessionId: input.resumeSessionId || "editor-session" };
+    },
+  });
+  assert.equal(exec.pty.writeReliable("hello"), true);
+  assert.equal(exec.pendingEditorInput(), "hello");
+  ptys[0].exit(9);
+  await delay(6);
+  assert.equal(ptys[1].writes.at(-1), "hello", "新 PTY 必须恢复未提交文本且不能补 Enter");
+  assert.equal(exec.pendingEditorInput(), "hello");
+  assert.equal(exec.pty.writeReliable("\r"), true);
+  assert.equal(exec.pendingEditorInput(), "", "提交后不应再保存编辑态");
   exec.pty.kill();
 }
 
@@ -320,18 +372,88 @@ class FakePty {
   });
   exec.pty.write("\r");
   exec.pty.write("/settings\r");
+  exec.pty.write("\x1b"); // 关闭 settings selector，回到主编辑器
   exec.pty.write("/model gpt-test\r");
   assert.equal(exec.hasTurnInFlight(), false, "空提交和内置 TUI 命令不能制造假的在途 turn");
+  assert.deepEqual(exec.submissionState(), { version: 3, kind: "tui" }, "所有真实交给 PTY 的提交键都要进入宿主分类屏障");
   ptys[0].exit(9);
   await delay(6);
   assert.deepEqual(ptys[1].writes, [], "仅执行 TUI 命令后的空闲崩溃不得发恢复 prompt");
   exec.pty.write("/skill:review 请审查当前项目\r");
   assert.equal(exec.hasTurnInFlight(), true, "/skill 类真实请求必须保留崩溃恢复能力");
+  exec.markTurnInFlight(); // 模拟 SessionWatch 的 user-task 权威确认，并校正 unknown 编辑态
   exec.markStable();
   exec.pty.write("\x1b[200~line one\nline two\x1b[201~");
   assert.equal(exec.hasTurnInFlight(), false, "括号粘贴内的换行只是编辑内容");
   exec.pty.write("\r");
   assert.equal(exec.hasTurnInFlight(), true, "粘贴内容最终提交后应识别为真实 prompt");
+  exec.markStable();
+  const fragmentedStartVersion = exec.submissionState().version;
+  exec.pty.writeReliable("\x1b[20");
+  exec.pty.writeReliable("0~line one\nline two\x1b[20");
+  exec.pty.writeReliable("1~");
+  assert.equal(exec.hasTurnInFlight(), false, "跨 write 的粘贴起止边界和正文换行不能提前启动 turn");
+  assert.equal(exec.submissionState().version, fragmentedStartVersion, "粘贴正文换行不能冒充提交键");
+  exec.pty.writeReliable("\r");
+  assert.equal(exec.hasTurnInFlight(), true, "跨 write 粘贴结束后的 Enter 必须启动真实 prompt");
+  assert.deepEqual(exec.submissionState(), { version: fragmentedStartVersion + 1, kind: "ordinary" });
+  exec.markStable();
+  const fragmentedEndVersion = exec.submissionState().version;
+  exec.pty.writeReliable("\x1b[200~fragmented end\x1b");
+  exec.pty.writeReliable("[");
+  exec.pty.writeReliable("201~\r");
+  assert.equal(exec.hasTurnInFlight(), true, "结束控制序列逐字分片时也不能漏掉真实提交");
+  assert.deepEqual(exec.submissionState(), { version: fragmentedEndVersion + 1, kind: "ordinary" });
+  exec.markStable();
+  exec.pty.writeReliable("!echo local only\r");
+  assert.equal(exec.hasTurnInFlight(), false, "!bash 有独立生命周期，不能伪造 agent 恢复 turn");
+  assert.equal(exec.submissionState().kind, "shell");
+
+  exec.pty.writeReliable("/settings\r");
+  assert.equal(exec.submissionState().kind, "tui");
+  exec.pty.writeReliable("model\r");
+  const selectorSubmission = exec.submissionState();
+  assert.equal(selectorSubmission.kind, "unknown", "TUI overlay 内的搜索/选择 Enter 不能冒充 ordinary prompt");
+  exec.pty.writeReliable("provider\r");
+  const secondSelectorSubmission = exec.submissionState();
+  assert.equal(secondSelectorSubmission.kind, "unknown", "连续留在 TUI overlay 时，每次 Enter 都必须保持有界 unknown");
+  exec.pty.writeReliable("\x15second\r");
+  const ctrlUSelectorSubmission = exec.submissionState();
+  assert.equal(ctrlUSelectorSubmission.kind, "unknown", "selector 内 Ctrl-U 只清搜索词，不能冒充已退出 overlay");
+  exec.clearSpeculativeTurn(selectorSubmission.version);
+  assert.equal(exec.hasTurnInFlight(), true, "回收第一次 selector 提交不能清掉第二次的版本 token");
+  exec.clearSpeculativeTurn(secondSelectorSubmission.version);
+  assert.equal(exec.hasTurnInFlight(), true, "回收第二次 selector 提交不能清掉 Ctrl-U 后的新版本 token");
+  exec.clearSpeculativeTurn(ctrlUSelectorSubmission.version);
+  assert.equal(exec.hasTurnInFlight(), false, "无 user-task 的连续 selector 提交必须可逐版本回收");
+  exec.pty.writeReliable("\x1b");
+
+  // Up/光标键令本地镜像无法知道 Pi 最终提交了历史任务、空输入还是 TUI 命令。
+  // 分类窗口结束时只能撤销对应版本的推测态，不能碰后续提交或真实 user-task 确认态。
+  exec.pty.writeReliable("\x1b[A\r");
+  assert.equal(exec.hasTurnInFlight(), true, "历史/光标导航后的提交必须保守保留崩溃恢复能力");
+  const firstUnknown = exec.submissionState();
+  assert.equal(firstUnknown.kind, "unknown");
+  exec.pty.writeReliable("\x1b[A\r");
+  const secondUnknown = exec.submissionState();
+  exec.clearSpeculativeTurn(firstUnknown.version);
+  assert.equal(exec.hasTurnInFlight(), true, "旧分类 timer 只能回收自己的版本，不能清掉较新的 unknown 提交");
+  exec.clearSpeculativeTurn(secondUnknown.version);
+  assert.equal(exec.hasTurnInFlight(), false, "没有真实 session 事件的 unknown 提交应在分类窗口后释放假的恢复态");
+  ptys.at(-1).exit(9);
+  await delay(6);
+  assert.deepEqual(ptys.at(-1).writes, [], "假的 unknown 恢复态回收后，空闲崩溃不得注入恢复 prompt");
+
+  exec.pty.writeReliable("\x1b[A\r");
+  const confirmedHistoryVersion = exec.submissionState().version;
+  exec.markTurnInFlight(); // SessionWatch 看到了真实历史 user message
+  exec.clearSpeculativeTurn(confirmedHistoryVersion);
+  assert.equal(exec.hasTurnInFlight(), true, "真实 user-task 的确认态不能被同版本分类 timer 清除");
+  ptys.at(-1).exit(9);
+  await delay(6);
+  assert.equal(ptys.at(-1).writes.some((text) => text.includes("系统故障恢复")), true,
+    "真实历史任务在 unknown 推测态回收后仍必须自动恢复");
+  exec.markStable();
   exec.pty.kill();
 }
 
@@ -583,14 +705,26 @@ assert.doesNotMatch(renderer, /reconnectTried/, "一次性重连开关不能冒�
 
 const server = readFileSync(join(root, "src/server.ts"), "utf8");
 const loop = readFileSync(join(root, "src/loop.ts"), "utf8");
+const sourceSection = (source, startMarker, endMarker, label) => {
+  const start = source.indexOf(startMarker);
+  assert.ok(start >= 0, `${label} 缺少起始标记：${startMarker}`);
+  const end = source.indexOf(endMarker, start + startMarker.length);
+  assert.ok(end > start, `${label} 缺少结束标记：${endMarker}`);
+  return { source: source.slice(start, end), start, end };
+};
 assert.match(server, /spawnRecoveringPiPty/);
+assert.match(server, /removePendingInputClassification[\s\S]*?pending\.kind === "unknown"[\s\S]*?exec\.clearSpeculativeTurn\(version\)/,
+	"unknown 分类窗口必须按 submission version 回收推测恢复态");
+assert.match(server, /reserveQueueInputClassification[\s\S]*?pending\.timer = setTimeout[\s\S]*?removePendingInputClassification\(submission\.version\)/,
+	"只有已真实交付 PTY 的非持久分类才能启动按版本回收 timer");
 assert.match(server, /if \(previousRun\) pendingTerminations\.push\(previousRun\.stop\(\)\)/,
   "同一 runToken 只能保留一个执行进程，且接管前必须请求旧进程退出");
 assert.match(server, /const stopped = \(await Promise\.all\(pendingTerminations\)\)\.every\(Boolean\)/,
   "新进程启动前必须等待旧进程和同 session 终止屏障全部完成");
 assert.match(server, /if \(!stopped\)[\s\S]*?previous-process-still-running/,
   "无法确认旧进程退出时必须拒绝创建会并行双写的新进程");
-assert.match(server, /ws\.close\(4408, "retry-exhausted"\)/);
+assert.match(server, /processRecoveryExhausted \? 4408 : 1000/,
+  "进程最终退出必须关闭所有 attachment，即使原始 WS 已经离开");
 assert.match(server, /maxRetries: 0/, "Pi 原生 20 次之后不得再叠加一套模型请求重试");
 assert.ok(server.indexOf("await Promise.all(pendingTerminations)") < server.indexOf("exec = runtime.spawnRecoveringPiPty"),
   "旧 Pi 必须在新 Pi 启动前停止，不得重叠写同一 session");
@@ -612,18 +746,142 @@ assert.match(server, /new PendingRunInputHandoff\(\)/,
   "首次尚无 sessionId 时，ready 前输入也必须按 runToken 跨连续断线交接");
 assert.match(server, /pendingRunInputs\.append[\s\S]*?runtime = await loadLiveRuntime\(\)/,
   "冷启动首个 await 之前收到的终端输入必须先进入可交接槽");
-assert.ok(server.indexOf('ws.on("message"') < server.indexOf("runtime = await loadLiveRuntime()"), "冷启动首个 await 前必须先接住 WebSocket 输入");
+assert.ok(server.indexOf("bindRuntimeSocket(ws)") < server.indexOf("runtime = await loadLiveRuntime()"), "冷启动首个 await 前必须先接住 WebSocket 输入");
+const initializingRegistrationAt = server.indexOf("initializingRuns.set(runToken, initializingRun)");
+const pendingTerminationAwaitAt = server.indexOf("await Promise.all(pendingTerminations)", initializingRegistrationAt);
+const runtimeLoadAwaitAt = server.indexOf("runtime = await loadLiveRuntime()", initializingRegistrationAt);
+assert.ok(initializingRegistrationAt >= 0, "冷启动必须登记可按 runToken 取消的 initializing runtime");
+assert.ok(pendingTerminationAwaitAt < 0 || initializingRegistrationAt < pendingTerminationAwaitAt,
+  "initializing runtime 必须在等待旧代终止前登记，关闭刚创建的 iframe 才能取消它");
+assert.ok(runtimeLoadAwaitAt > initializingRegistrationAt,
+  "initializing runtime 必须在 loadLiveRuntime 的首个冷启动 await 前登记");
 const claimAt = server.indexOf("runConnectionClaims.set(runToken, connectionClaim)");
-const closeFlagAt = server.indexOf('ws.once("close"');
+const attachAt = server.indexOf("bindRuntimeSocket(ws)");
 const runtimeAwaitAt = server.indexOf("runtime = await loadLiveRuntime()");
 const spawnAt = server.indexOf("exec = runtime.spawnRecoveringPiPty");
-assert.ok(claimAt >= 0 && closeFlagAt > claimAt && runtimeAwaitAt > closeFlagAt && spawnAt > runtimeAwaitAt,
-  "runToken 必须在首个 await 前同步抢占，并在异步初始化前安装 close flag");
-assert.match(server, /if \(socketClosed \|\| !ownsConnectionClaim\(\)\)[\s\S]*?superseded-before-spawn/, "await 返回后必须 CAS，旧 generation 不得 spawn");
+assert.ok(claimAt >= 0 && attachAt > claimAt && runtimeAwaitAt > attachAt && spawnAt > runtimeAwaitAt,
+  "runToken 必须在首个 await 前同步抢占，并在异步初始化前登记 attachment");
+assert.match(server, /if \(!ownsConnectionClaim\(\)\)[\s\S]*?superseded-before-spawn/, "await 返回后必须 CAS，旧 generation 不得 spawn");
 assert.match(server, /superseded-after-spawn/, "spawn 后仍须二次 CAS，loser 必须杀掉自己的 Pi");
 assert.match(server, /const broadcastRun[\s\S]*?if \(ownsConnectionClaim\(\)\) broadcast/, "旧 generation 的 SSE 必须静默");
 assert.match(server, /pendingSupervisorReview/, "重连状态必须携带尚未完成的监督验收");
-assert.match(server, /supervisorStartupAbort\.abort\(\)/, "断线或被接管必须取消监督初始化退避");
+assert.match(server, /const detachRuntimeSocket[\s\S]*?runtimeSockets\.delete\(socket\)[\s\S]*?socket\.off/,
+  "普通 WS close 只能 detach，不能终止 session runtime");
+const detachSource = server.slice(server.indexOf("const detachRuntimeSocket"), server.indexOf("const bindRuntimeSocket"));
+assert.doesNotMatch(detachSource, /cleanupRuntime|beginTermination|supervisorStartupAbort|watch\.stop/,
+  "attachment 离开不能停止 Pi、SessionWatch 或 Supervisor");
+assert.match(server, /attach: attachRuntimeSocket/, "手动与 Queue 会话必须复用同一个 runtime attach 能力");
+const activeRunRoute = sourceSection(server,
+  'if (url.pathname === "/sessions/active-run"',
+  'if (url.pathname === "/sessions/stop"',
+  "active-run route").source;
+assert.match(activeRunRoute, /if\s*\(initializingRunForSession\(cwd, sessionId\)\)[\s\S]*?writeHead\(503/,
+  "初始化中的 session 必须返回 503，不能被误报为 inactive 404");
+assert.ok(activeRunRoute.indexOf("session runtime is initializing") < activeRunRoute.indexOf("session has no active runtime"),
+  "active-run 必须先排除 initializing runtime，之后才允许返回 404");
+
+const stopRoute = sourceSection(server,
+  'if (url.pathname === "/sessions/stop"',
+  'if (url.pathname === "/run/info"',
+  "session stop route").source;
+assert.match(stopRoute, /if\s*\(sessionId\s*&&\s*!SAFE_SESSION_ID\.test\(sessionId\)\)/,
+  "显式停止必须允许只有 provisional runToken、尚无 sessionId 的冷启动取消");
+assert.match(stopRoute, /const initializing = initializingRuns\.get\(runToken\)[\s\S]*?finishStop\(initializing\.cancel\(\)\)/,
+  "停止路由必须能按 runToken 取消 initializing runtime");
+assert.match(stopRoute, /const finishStop[\s\S]*?stopping\.then\(\(stopped\)[\s\S]*?if \(stopped\)[\s\S]*?writeHead\(200[\s\S]*?writeHead\(503/,
+  "停止响应必须等待终止结果，未确认终止时返回 503");
+assert.match(stopRoute, /finishStop\(run\.stop\(\)\)/,
+  "活动 runtime 的停止结果必须接入等待响应流程");
+assert.doesNotMatch(stopRoute, /void\s+run\.stop\(\)/,
+  "停止路由不得 fire-and-forget runtime termination");
+assert.doesNotMatch(stopRoute, /writeHead\(202/,
+  "终止尚未确认时不得返回已接受并假装停止成功");
+assert.match(stopRoute, /if \(!rememberRunStopIntent\(runToken, cwd, sessionId\)\)[\s\S]*?writeHead\(200[\s\S]*?end\("stopped-before-start"\)/,
+  "runtime 尚未登记时，stop 必须先留下 runToken 取消意图并返回幂等成功");
+
+const ptyStopIntentAt = server.indexOf("const stopIntent = currentRunStopIntent(runToken)");
+const ptyClaimRegistrationAt = server.indexOf("runConnectionClaims.set(runToken, connectionClaim)", ptyStopIntentAt);
+const ptyRuntimeLoadAt = server.indexOf("runtime = await loadLiveRuntime()", ptyStopIntentAt);
+const ptySpawnAt = server.indexOf("exec = runtime.spawnRecoveringPiPty", ptyStopIntentAt);
+assert.ok(ptyStopIntentAt >= 0
+  && ptyClaimRegistrationAt > ptyStopIntentAt
+  && ptyRuntimeLoadAt > ptyStopIntentAt
+  && ptySpawnAt > ptyStopIntentAt,
+  "PTY 必须在 claim、动态加载和 spawn 之前检查 stop-before-registration tombstone");
+const ptyStopIntentGuard = server.slice(ptyStopIntentAt, ptyClaimRegistrationAt);
+assert.match(ptyStopIntentGuard, /if \(stopIntent\)[\s\S]*?ws\.close\(1000, "run-cancelled-before-start"\)[\s\S]*?return/,
+  "迟到的 PTY upgrade 命中取消意图后必须在登记 claim 前直接结束");
+
+const runInfoRoute = sourceSection(server,
+  'if (url.pathname === "/run/info"',
+  'if (url.pathname === "/loop/start"',
+  "run info route").source;
+assert.match(runInfoRoute, /!run\s*\|\|\s*!claim\s*\|\|\s*claim\.closed/,
+  "正在终止的 closed claim 不得通过 run/info 假装 ready");
+const attachRoute = sourceSection(server,
+  "if (wantsAttach)",
+  "if (requestedActiveRun)",
+  "runtime attach route").source;
+assert.match(attachRoute, /!attachedRun\s*\|\|\s*!attachedClaim\s*\|\|\s*!attachedSessionClaim\s*\|\|\s*attachedClaim\.closed/,
+  "正在终止的 closed claim 不得接受新 attachment");
+
+const finalizeSection = sourceSection(server,
+  "const finalizeRuntime = (): void =>",
+  "requestRuntimeStop =",
+  "runtime finalization");
+const stopLifecycleSection = sourceSection(server,
+  "requestRuntimeStop =",
+  "const stopRuntime =",
+  "runtime stop lifecycle").source;
+const terminationSection = sourceSection(server,
+  "const beginTermination = (): Promise<boolean> =>",
+  "cancelSpawnedRuntime = beginTermination",
+  "termination barrier").source;
+assert.match(finalizeSection.source, /activeRuns\.delete\(runToken\)/,
+  "只有终止确认后的 finalize 才能移除 active runtime identity");
+const activeRunDeletionPositions = [...server.matchAll(/activeRuns\.delete\(runToken\)/g)].map((match) => match.index);
+assert.ok(activeRunDeletionPositions.length > 0 && activeRunDeletionPositions.every((index) => index >= finalizeSection.start && index < finalizeSection.end),
+  "active runtime registry 不能在终止确认前从其他路径提前删除");
+assert.match(stopLifecycleSection, /eventual\.then\(\(stopped\)[\s\S]*?if \(stopped\) finalizeRuntime\(\)/,
+  "延迟终止最终确认成功后必须完成 registry 清理");
+assert.match(stopLifecycleSection, /immediate\.then\(\(stopped\)[\s\S]*?if \(stopped\) finalizeRuntime\(\)[\s\S]*?updateRuntimeStopStatus\("unconfirmed"\)/,
+  "即时终止只有 true 才能 finalize，false 必须保留 identity 并标记未确认");
+assert.doesNotMatch(stopLifecycleSection, /activeRuns\.delete|runConnectionClaims\.delete|sessionConnectionClaims\.delete/,
+  "requestRuntimeStop 不能在终止确认前删除 runtime/claim registry");
+assert.match(terminationSection, /terminationEventual\s*=\s*Promise\.allSettled\(\[executorStop, supervisorFullyStopped\]\)/,
+  "最终终止确认必须继续依赖 stopAndWait 的 executorStop 结果");
+assert.doesNotMatch(terminationSection, /executorFullyStopped|exec\.pty\.onExit/,
+  "stopAndWait=false 时不能用 PTY leader 的 onExit 冒充整个进程组已停止");
+
+const processExitHandler = sourceSection(server,
+  "exec.pty.onExit((event) =>",
+  "const handleSocketMessage =",
+  "executor exit handler").source;
+assert.match(processExitHandler, /void requestRuntimeStop!\(preserve, code, reason\)/,
+  "Pi 最终退出必须始终触发 runtime 收口，与是否还有 attachment 无关");
+assert.doesNotMatch(processExitHandler, /runtimeSockets\.(?:size|has)|if\s*\(runtimeSockets/,
+  "进程退出收口不得以仍有界面 attachment 为前提");
+
+const reliableAckSection = sourceSection(server,
+  "const sendReliableInputAck =",
+  "const sendReliableInputNack =",
+  "reliable input ACK").source;
+assert.match(reliableAckSection, /if \(sendSocketFrame\(target, frame\)\) continue;[\s\S]*?target\.close\(1013, "input-ack-backpressure"\)/,
+  "ACK 遇到发送背压必须主动关闭 socket，让客户端安全重发同一 input id");
+const reliableNackSection = sourceSection(server,
+  "const sendReliableInputNack =",
+  "const rememberReliableInputReply =",
+  "reliable input NACK").source;
+assert.match(reliableNackSection, /if \(sendSocketFrame\(socket,[\s\S]*?\)\) return;[\s\S]*?socket\.close\(1013, "input-nack-backpressure"\)/,
+  "NACK 发送失败也必须主动关闭 socket，不能留下永久等待的假健康连接");
+
+const stopStatusSection = sourceSection(server,
+  "updateRuntimeStopStatus = (state) =>",
+  "settleSessionFailure =",
+  "runtime stop status").source;
+assert.match(stopStatusSection, /if \(state === "failed"\)[\s\S]*?terminationWasUnconfirmed = false/,
+  "异常终止确认后必须清除旧的 unconfirmed 标志，避免后续状态继续冒充待确认");
+assert.match(server, /supervisorStartupAbort\.abort\(\)/, "runtime 真正终止时必须取消监督初始化退避");
 assert.match(renderer, /const ready = await resolveActiveRunSession[\s\S]*?if \(!ready\)[\s\S]*?socket\.close\(1013/, "应用层未 ready 必须占用重连预算，不能保持假在线");
 assert.match(loop, /spawnRecoveringPiPty/);
 assert.match(loop, /maxRetries: 0/);
@@ -721,34 +979,6 @@ console.log(JSON.stringify({
     assert.equal(settings.compactionPatched, true, "TUI 手动压缩入口必须安装独立重试");
     assert.equal(settings.autoCompactionPatched, true, "TUI 自动压缩入口必须安装独立重试");
     assert.equal(settings.agentBackoffPatched, true, "TUI 普通模型请求必须安装封顶退避");
-  } finally {
-    rmSync(agentDir, { recursive: true, force: true });
-  }
-}
-
-// Queue RPC worker 只能在自己的进程内关闭 agent/provider 重试和自动压缩；不能写用户设置，
-// 也不能让“一个持久化 Attempt”在 SDK 内部悄悄放大成多次请求。
-{
-  const agentDir = mkdtempSync(join(tmpdir(), "goal-mode-queue-preload-agent-"));
-  const preload = pathToFileURL(join(root, "src/pi-retry-preload.mjs")).href;
-  const program = `import { SettingsManager } from "@earendil-works/pi-coding-agent";
-const manager = SettingsManager.create(process.cwd(), process.env.TEST_AGENT_DIR);
-console.log(JSON.stringify({
-  retry: manager.getRetrySettings(),
-  provider: manager.getProviderRetrySettings(),
-  compaction: manager.getCompactionSettings(),
-}));`;
-  const child = spawnSync(process.execPath, ["--import", preload, "--input-type=module", "-e", program], {
-    cwd: root,
-    encoding: "utf8",
-    env: { ...process.env, GOAL_MODE_QUEUE_WORKER: "1", TEST_AGENT_DIR: agentDir },
-  });
-  try {
-    assert.equal(child.status, 0, child.stderr);
-    const settings = JSON.parse(child.stdout.trim());
-    assert.deepEqual(settings.retry, { enabled: false, maxRetries: 0, baseDelayMs: 2_000 });
-    assert.equal(settings.provider.maxRetries, 0);
-    assert.equal(settings.compaction.enabled, false);
   } finally {
     rmSync(agentDir, { recursive: true, force: true });
   }

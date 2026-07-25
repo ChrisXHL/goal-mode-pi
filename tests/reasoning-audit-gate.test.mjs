@@ -5,7 +5,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const { createSupervisorExtension } = await import(join(root, "src/supervisor-extension.ts"));
+const {
+  createSupervisorExtension,
+  directiveDelegatesToUser,
+  executorRequestsUserParticipation,
+} = await import(join(root, "src/supervisor-extension.ts"));
 const { loadState } = await import(join(root, "src/state.ts"));
 
 const work = mkdtempSync(join(tmpdir(), "gm-audit-"));
@@ -85,6 +89,97 @@ t("记录任务事实", txt(await taskFact.execute("l2", { id: "paid-order", cla
 t("任务要求写入完成证据", txt(await verifyRequirement.execute("l3", { id: "validate-demand", evidence: "付款凭证与交付记录显示客户无补贴完成付款，满足真实需求验证规则。" })).includes("已记录完成证据"));
 t("完整事实门最终放行", txt(await mark.execute("7", completion)).startsWith("已确认目标达成"));
 
+// “不把问题抛给用户”必须是工具层硬门，不只是提示词。
+for (const message of [
+  "请让用户在浏览器中登录后再继续",
+  "要求客户把验证码输入页面",
+  "等待用户完成登录后继续",
+  "用户确认后继续",
+  "ask the user for credentials",
+]) t(`检出委派用户：${message}`, directiveDelegatesToUser(message));
+for (const message of [
+  "请你修改文件并运行测试",
+  "删除“请用户登录”提示",
+  "若页面要求用户登录，执行端使用现有会话继续",
+]) t(`保留执行端自主动作：${message}`, !directiveDelegatesToUser(message));
+for (const message of [
+  "请先登录后台，再告诉我结果",
+  "等你把验证码输入完再继续",
+  "请把验证码发给我",
+  "请在手机上扫码",
+  "如果方便请提供资料",
+  "麻烦您在浏览器中完成登录",
+  "烦请上传文件",
+  "Could you log in and approve it?",
+]) t(`检出执行端向真用户求助：${message}`, executorRequestsUserParticipation(message));
+
+const userWork = mkdtempSync(join(tmpdir(), "gm-user-gate-"));
+const userState = loadState({ goal: "在管理后台核验并修正配置", workdir: userWork, testCmd: "" });
+const userTools = new Map();
+const ordinarySuggestions = [];
+const participationRequests = [];
+createSupervisorExtension(
+  userState,
+  (message) => ordinarySuggestions.push(message),
+  () => true,
+  (message) => { participationRequests.push(message); return true; },
+)({ registerTool: (tool) => userTools.set(tool.name, tool) });
+const userInject = userTools.get("inject_directive");
+const userSetLedger = userTools.get("set_task_ledger");
+const userAttempt = userTools.get("record_task_attempt");
+const requestUser = userTools.get("request_user_participation");
+
+t("普通指令不得要求用户登录", txt(await userInject.execute("u1", { message: "请让用户在浏览器中登录后再继续" })).startsWith("拒绝"));
+t("普通指令不得伪造专用前缀", txt(await userInject.execute("u2", { message: "【必须用户参与｜私密访问】请用户登录" })).startsWith("拒绝"));
+t("账本下一步不得交给用户", txt(await userSetLedger.execute("u3", {
+  requirements: [{ id: "admin-fix", description: "核验并修正后台配置" }],
+  next_action: "等待用户登录并修改配置",
+})).startsWith("拒绝"));
+t("建立用户参与证据账本", txt(await userSetLedger.execute("u4", {
+  requirements: [{ id: "admin-fix", description: "核验并修正后台配置" }],
+  next_action: "检查现有会话、环境凭据和可用的浏览器能力",
+})).includes("task ledger 已建立"));
+await userAttempt.execute("u5", {
+  action: "读取 README 中的登录说明",
+  outcome: "no_new_evidence", blocker: "none",
+  learned: "文档只有通用说明，未产生实际访问阻塞证据",
+  next_action: "检查现有浏览器会话和本地安全凭据",
+});
+const baseUserRequest = {
+  category: "private_access", requirement_id: "admin-fix",
+  capabilities_checked: ["检查已发现的 browser skill", "检查环境变量与现有会话"],
+  blocker: "后台登录页要求账户持有者完成短信验证",
+  evidence: "实际打开后台后显示短信验证挑战，现有会话和环境凭据均无法继续",
+  why_user_is_irreplaceable: "短信发送到账户持有者的私人手机，agent 不持有该设备或账户权限",
+  exact_request: "请在登录页自行完成短信验证并回复已登录",
+  resume_after: "读取后台现状，修正配置，再做管理端和公开端回读验证",
+};
+t("无关尝试不能解锁用户参与", txt(await requestUser.execute("u6", baseUserRequest)).startsWith("拒绝"));
+await userAttempt.execute("u7", {
+  action: "检查环境凭据、现有会话并实际打开后台登录页",
+  outcome: "blocked", blocker: "access",
+  learned: "登录页明确要求账户持有者在私人手机上完成短信验证码验证",
+  next_action: "评估是否符合用户专属验证门禁并保留后续自主步骤",
+});
+t("合法登录证据不能夹带一般选择", txt(await requestUser.execute("u8", {
+  ...baseUserRequest, exact_request: "请决定产品界面采用红色还是蓝色",
+})).startsWith("拒绝"));
+t("严禁索要密码或验证码内容", txt(await requestUser.execute("u9", {
+  ...baseUserRequest, exact_request: "请把登录密码和短信验证码发给我",
+})).startsWith("拒绝"));
+
+const unsupportedTools = new Map();
+createSupervisorExtension(userState, () => {})({ registerTool: (tool) => unsupportedTools.set(tool.name, tool) });
+t("宿主无专用暂停回调时拒绝降级", txt(await unsupportedTools.get("request_user_participation").execute("u10", baseUserRequest)).includes("宿主不支持"));
+
+userState.completed = true;
+t("任务已完成后不得再请求用户", txt(await requestUser.execute("u11", baseUserRequest)).startsWith("拒绝"));
+userState.completed = false;
+const acceptedRequest = txt(await requestUser.execute("u12", baseUserRequest));
+t("只有合法最小动作可进入用户参与门", acceptedRequest.includes("已确认") && participationRequests.length === 1 && ordinarySuggestions.length === 0);
+t("同一监督轮不得重复发请求", txt(await requestUser.execute("u13", baseUserRequest)).startsWith("拒绝") && participationRequests.length === 1);
+
 rmSync(work, { recursive: true, force: true });
+rmSync(userWork, { recursive: true, force: true });
 console.log(bad ? `❌ ${bad} 项失败` : `✅ 认知审计事实门：全部 ${ok} 项通过`);
 process.exit(bad ? 1 : 0);

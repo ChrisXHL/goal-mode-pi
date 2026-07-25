@@ -4,9 +4,99 @@ const $ = (id) => document.getElementById(id);
 const launchParams = new URLSearchParams(location.search);
 const embeddedThread = launchParams.get("embedded") === "1";
 let mainThreadSession = "";
+let mainThreadQueueOrigin = null;
 let threadSeq = 1;
 let activeThreadView = "main";
 const openingThreadByPath = new Map();
+let activeQueueContext = null;
+let queueContextReturnView = "main";
+let queueContextRequestVersion = 0;
+let queueContextRefreshTimer = null;
+const queueOriginLookupFlights = new Map();
+
+function normalizeQueueOrigin(origin, fallbackCwd = "") {
+  if (!origin || typeof origin !== "object") return null;
+  const cwd = typeof origin.cwd === "string" && origin.cwd ? origin.cwd : fallbackCwd;
+  const queueId = typeof origin.queueId === "string" ? origin.queueId : "";
+  const itemId = typeof origin.itemId === "string" ? origin.itemId : "";
+  if (!cwd || !queueId || !itemId) return null;
+  return {
+    cwd, queueId, itemId,
+    queueTitle: typeof origin.queueTitle === "string" ? origin.queueTitle : "",
+    queueState: typeof origin.queueState === "string" ? origin.queueState : "",
+    sourceKey: typeof origin.sourceKey === "string" ? origin.sourceKey : "",
+  };
+}
+function setFrameQueueOrigin(frame, origin) {
+  const normalized = normalizeQueueOrigin(origin, frame?.dataset.cwd || "");
+  if (!frame || !normalized) return;
+  frame.dataset.queueCwd = normalized.cwd;
+  frame.dataset.queueId = normalized.queueId;
+  frame.dataset.queueItemId = normalized.itemId;
+  frame.dataset.queueTitle = normalized.queueTitle;
+  frame.dataset.queueState = normalized.queueState;
+  frame.dataset.queueSourceKey = normalized.sourceKey;
+}
+function queueOriginForView(id = activeThreadView) {
+  if (id === "main") return mainThreadQueueOrigin;
+  const frame = $(id);
+  if (!frame?.dataset.queueId) return null;
+  return normalizeQueueOrigin({
+    cwd: frame.dataset.queueCwd || frame.dataset.cwd,
+    queueId: frame.dataset.queueId,
+    itemId: frame.dataset.queueItemId,
+    queueTitle: frame.dataset.queueTitle,
+    queueState: frame.dataset.queueState,
+    sourceKey: frame.dataset.queueSourceKey,
+  });
+}
+function setQueueOriginForView(id, origin) {
+  const normalized = normalizeQueueOrigin(origin, id === "main" ? current : $(id)?.dataset.cwd || "");
+  if (!normalized) return;
+  if (id === "main") mainThreadQueueOrigin = normalized;
+  else setFrameQueueOrigin($(id), normalized);
+  updateQueueReturnEntry();
+}
+function updateQueueReturnEntry() {
+  const button = $("queueReturn");
+  if (!button) return;
+  const origin = queueOriginForView();
+  button.hidden = embeddedThread || !!activeQueueContext || !origin;
+  button.setAttribute("aria-expanded", activeQueueContext ? "true" : "false");
+  button.title = origin?.queueTitle ? `返回来源队列：${origin.queueTitle}` : "返回来源队列";
+}
+function queueOriginTargetMatches(viewId, path, session) {
+  if (viewId === "main") return mainThreadSession === session && current === path;
+  const frame = $(viewId);
+  return !!frame?.isConnected && frame.dataset.cwd === path && frame.dataset.session === session;
+}
+async function discoverQueueOrigin(viewId, path, session) {
+  if (!path || !session || queueOriginForView(viewId) || !queueOriginTargetMatches(viewId, path, session)) return;
+  const lookupKey = `${viewId}\0${path}\0${session}`;
+  const existing = queueOriginLookupFlights.get(lookupKey);
+  if (existing) return existing;
+  const lookup = (async () => {
+    try {
+      for (const retryDelay of [0, 200, 600]) {
+        if (retryDelay) await new Promise((resolve) => setTimeout(resolve, retryDelay));
+        if (queueOriginForView(viewId) || !queueOriginTargetMatches(viewId, path, session)) return;
+        const r = await fetch(`/queues/origin?cwd=${encodeURIComponent(path)}&session=${encodeURIComponent(session)}`, { cache: "no-store" });
+        if (!r.ok) {
+          if (r.status === 404 && retryDelay < 600) continue;
+          return;
+        }
+        const body = await r.json();
+        const origin = normalizeQueueOrigin({ cwd: body.cwd || path, ...body.origin });
+        if (!origin || !queueOriginTargetMatches(viewId, path, session)) return;
+        setQueueOriginForView(viewId, origin);
+        return;
+      }
+    } catch {}
+  })();
+  queueOriginLookupFlights.set(lookupKey, lookup);
+  try { return await lookup; }
+  finally { if (queueOriginLookupFlights.get(lookupKey) === lookup) queueOriginLookupFlights.delete(lookupKey); }
+}
 
 function threadCwd() {
   if (activeThreadView === "main") return current;
@@ -16,24 +106,57 @@ function activeThreadSession() {
   return activeThreadView === "main" ? mainThreadSession : ($(activeThreadView)?.dataset.session || "");
 }
 function activateThreadView(id) {
+  activeQueueContext = null;
+  queueContextRequestVersion++;
+  clearTimeout(queueContextRefreshTimer);
+  queueContextRefreshTimer = null;
+  $("queueContextView").hidden = true;
   activeThreadView = id;
   $("mainContent").hidden = id !== "main";
   $("threadFrames").classList.toggle("active", id !== "main");
   for (const frame of document.querySelectorAll(".thread-frame")) frame.classList.toggle("active", frame.id === id);
   $("rechoose").hidden = id === "main" ? !mode : false;
+  updateQueueReturnEntry();
   renderSidebar();
   if (id !== "main") $(id)?.contentWindow?.postMessage({ type: "thread-activated" }, location.origin);
+  else if (mode === "live") {
+    scheduleFit();
+    requestAnimationFrame(() => { try { term?.focus(); } catch {} });
+  }
 }
-function closeThreadView(id) {
+async function stopSessionRuntime(path, session, knownRunToken = "") {
+  if (!path || !knownRunToken) return false;
+  const runToken = knownRunToken;
+  try {
+    const sessionQuery = session ? `&session=${encodeURIComponent(session)}` : "";
+    const stopUrl = `/sessions/stop?cwd=${encodeURIComponent(path)}${sessionQuery}&run=${encodeURIComponent(runToken)}`;
+    const response = await fetch(stopUrl, { method: "POST", cache: "no-store" });
+    return response.ok || response.status === 404;
+  } catch {
+    // 显式结束请求失败时不伪称后台已停；服务端 runtime 仍可从历史重新附着。
+    return false;
+  }
+}
+function showRuntimeStopFailure() {
+  try { term && term.write("\r\n\x1b[31m[后台进程尚未确认停止。为避免丢失任务，会话仍保持打开；请稍后再试。]\x1b[0m\r\n"); } catch {}
+  if ($("life")) $("life").textContent = "停止未确认 · 会话仍保持打开";
+}
+async function closeThreadView(id) {
   const frame = $(id); if (!frame) return;
-  const wasActive = activeThreadView === id;
+  const runToken = frame.dataset.runToken || "";
+  const stopped = await stopSessionRuntime(frame.dataset.cwd || "", frame.dataset.session || "", runToken);
+  if (!frame.isConnected || (frame.dataset.runToken || "") !== runToken) return;
+  if (!stopped) {
+    frame.contentWindow?.postMessage({ type: "thread-stop-failed" }, location.origin);
+    return;
+  }
   frame.remove();
-  if (wasActive) activateThreadView("main");
+  if (activeThreadView === id) activateThreadView("main");
 }
-function requestThread(path, session = "", { forceNew = false } = {}) {
+function requestThread(path, session = "", { forceNew = false, queueOrigin = null } = {}) {
   if (!path) return;
   if (embeddedThread) {
-    parent.postMessage({ type: "open-thread", path, session }, location.origin);
+    parent.postMessage({ type: "open-thread", path, session, queueOrigin }, location.origin);
     return;
   }
   // “新会话”若尚未输入过，就继续使用它。这样连续点新建不会留下空白会话。
@@ -41,15 +164,19 @@ function requestThread(path, session = "", { forceNew = false } = {}) {
     // 新 iframe 还没把 session id 回传时，同一路径只能有一个正在启动的空会话。
     const starting = [...document.querySelectorAll(".thread-frame")].find((frame) => frame.dataset.cwd === path && !frame.dataset.session);
     if (starting) return activateThreadView(starting.id);
-    if (mode === "live" && activeThreadView === "main" && !mainThreadSession) return activateThreadView("main");
+    // 只能复用同一项目的主空会话。否则点击其他项目时会被错误留在当前会话，
+    // 表现为项目打不开，也无法在目标项目创建新任务。
+    if (mode === "live" && activeThreadView === "main" && !mainThreadSession && current === path) {
+      return activateThreadView("main");
+    }
     if (openingThreadByPath.has(path)) return;
     const opening = reusableSession(path)
-      .then((id) => openThread(path, id))
+      .then((id) => openThread(path, id, false, queueOrigin))
       .finally(() => openingThreadByPath.delete(path));
     openingThreadByPath.set(path, opening);
     return;
   }
-  openThread(path, session, forceNew);
+  openThread(path, session, forceNew, queueOrigin);
 }
 async function reusableSession(path) {
   try {
@@ -58,25 +185,43 @@ async function reusableSession(path) {
   } catch {}
   return "";
 }
-function openThread(path, session = "", forceNew = false) {
-  if (session && session === mainThreadSession) return activateThreadView("main");
+function openThread(path, session = "", forceNew = false, queueOrigin = null) {
+  if (session && session === mainThreadSession && current === path) {
+    if (queueOrigin) setQueueOriginForView("main", queueOrigin);
+    else void discoverQueueOrigin("main", path, session);
+    return activateThreadView("main");
+  }
   for (const frame of document.querySelectorAll(".thread-frame")) {
-    if (session && frame.dataset.session === session && frame.dataset.cwd === path) return activateThreadView(frame.id);
+    if (session && frame.dataset.session === session && frame.dataset.cwd === path) {
+      if (queueOrigin) setQueueOriginForView(frame.id, queueOrigin);
+      else void discoverQueueOrigin(frame.id, path, session);
+      return activateThreadView(frame.id);
+    }
   }
   const id = `threadFrame${++threadSeq}`;
   const frame = document.createElement("iframe");
   frame.id = id; frame.className = "thread-frame"; frame.dataset.cwd = path; frame.dataset.session = session;
+  if (queueOrigin) setFrameQueueOrigin(frame, queueOrigin);
   frame.src = `/?embedded=1&cwd=${encodeURIComponent(path)}${session ? `&session=${encodeURIComponent(session)}` : ""}${forceNew ? "&new=1" : ""}`;
   $("threadFrames").appendChild(frame);
   activateThreadView(id);
+  if (session && !queueOrigin) void discoverQueueOrigin(id, path, session);
 }
 addEventListener("message", (event) => {
   if (event.origin !== location.origin || !event.data) return;
-  if (event.data.type === "open-thread") requestThread(event.data.path, event.data.session || "");
+  if (event.data.type === "open-thread") requestThread(event.data.path, event.data.session || "", { queueOrigin: event.data.queueOrigin || null });
+  if (event.data.type === "thread-runtime") {
+    for (const frame of document.querySelectorAll(".thread-frame")) {
+      if (frame.contentWindow === event.source) frame.dataset.runToken = event.data.runToken || frame.dataset.runToken || "";
+    }
+  }
+  if (event.data.type === "thread-stop-failed" && embeddedThread) showRuntimeStopFailure();
   if (event.data.type === "thread-session") {
     for (const frame of document.querySelectorAll(".thread-frame")) {
       if (frame.contentWindow === event.source) {
         frame.dataset.session = event.data.session || "";
+        frame.dataset.runToken = event.data.runToken || frame.dataset.runToken || "";
+        if (frame.dataset.session && !frame.dataset.queueId) void discoverQueueOrigin(frame.id, frame.dataset.cwd, frame.dataset.session);
         renderSidebar();
       }
     }
@@ -91,9 +236,14 @@ let activeRunToken = "";
 // 右下角的活动态只消费已经到达浏览器的真实事件：不能因为任务尚未完成就假装在转。
 const GATE_ACTIVITY_TTL_MS = 4500;
 let latestGateState = null;
+let supervisorStatus = null;
+let supervisorSnapshotVersion = -1;
 let gateActivity = null;
 let gateActivityTimer = null;
-let restoringSupervisorHistory = false;
+let restoringSupervisorRunToken = "";
+let supervisorHistoryRestoreGeneration = 0;
+let supervisorHistoryRetryTimer = null;
+let bufferedSupervisorLiveEvents = [];
 function atBottom(el) { return el.scrollHeight - el.scrollTop - el.clientHeight < 60; }
 function add(node) { const stick = atBottom(supFeed); supFeed.appendChild(node); if (stick) supFeed.scrollTop = supFeed.scrollHeight; }
 function clearEmpty() { const e = supFeed.querySelector(".empty"); if (e) e.remove(); }
@@ -103,9 +253,10 @@ function el(cls, text) { clearEmpty(); const d = document.createElement("div"); 
 const TOOL_CN = {
 	read: "读文件", bash: "运行命令", edit: "修改文件", write: "写文件",
 	git_diff: "看改了哪些文件", run_tests: "跑一遍测试", web_search: "上网查", web_fetch: "打开链接看",
-	mark_complete: "确认搞定", inject_directive: "提建议", set_progress: "更新进度", log_finding: "记一笔",
+	mark_complete: "确认搞定", inject_directive: "下令执行端", set_progress: "更新进度", log_finding: "记一笔",
 	set_focus_contract: "只选当前一个点", verify_focus_contract: "核实这个点是否闭环",
 	set_reasoning_audit: "检查思考盲区", set_true_intent: "确认真正要解决什么",
+	request_user_participation: "确认是否必须由你参与",
 	get_executor_transcript: "看它说了啥", remember: "记住项目经验", remember_user: "记住用户偏好",
 };
 const toolCN = (n) => TOOL_CN[n] || "调用扩展工具";
@@ -116,9 +267,20 @@ function clearGateActivity() {
   gateActivityTimer = null;
   renderGate();
 }
-function noteGateActivity(kind) {
+function resetSupervisorSnapshotView() {
+  supervisorHistoryRestoreGeneration++;
+  clearTimeout(supervisorHistoryRetryTimer);
+  supervisorHistoryRetryTimer = null;
+  restoringSupervisorRunToken = "";
+  bufferedSupervisorLiveEvents = [];
+  latestGateState = null;
+  supervisorStatus = null;
+  supervisorSnapshotVersion = -1;
+  clearGateActivity();
+}
+function noteGateActivity(kind, fromHistory = false) {
   // 恢复历史不是新的执行证据；否则刚打开旧会话也会误亮转圈。
-  if (restoringSupervisorHistory) return;
+  if (fromHistory) return;
   gateActivity = { kind, until: Date.now() + GATE_ACTIVITY_TTL_MS };
   clearTimeout(gateActivityTimer);
   gateActivityTimer = setTimeout(() => {
@@ -128,23 +290,90 @@ function noteGateActivity(kind) {
   }, GATE_ACTIVITY_TTL_MS);
   renderGate();
 }
+function acceptSupervisorSnapshotVersion(version) {
+  if (version == null) return true;
+  if (!Number.isSafeInteger(version) || version < 0 || version < supervisorSnapshotVersion) return false;
+  supervisorSnapshotVersion = version;
+  return true;
+}
+function setSupervisorStatus(status, snapshotVersion = status?.snapshotVersion) {
+  const phases = new Set(["initializing", "queued", "reviewing", "retrying", "compacting", "idle", "halted", "stopped", "failed"]);
+  if (!status || !phases.has(status.phase) || typeof status.busy !== "boolean") return;
+  if (!acceptSupervisorSnapshotVersion(snapshotVersion)) return;
+  supervisorStatus = { phase: status.phase, busy: status.busy };
+  renderGate();
+}
+function supervisorStatusText(status) {
+  if (!status) return "尚未收到核对状态";
+  if (status.phase === "initializing") return "监督正在准备";
+  if (status.phase === "queued") return "监督已接手 · 等待当前会话推进";
+  if (status.phase === "reviewing") return "核对进行中 · 暂无新输出";
+  if (status.phase === "retrying") return "监督重试中 · 暂无新输出";
+  if (status.phase === "compacting") return "监督正在整理上下文 · 暂无新输出";
+  if (status.phase === "failed") return "监督暂时不可用";
+  if (status.phase === "halted") return "监督已暂停 · 查看具体原因";
+  if (status.phase === "stopped") return "监督已停止";
+  return "等待下一轮核对";
+}
+function gatePresentation(state, status, activity, now = Date.now()) {
+  const s = state || {};
+  const pass = s.completed || s.lastTestPassed;
+  const active = !pass && activity && activity.until > now;
+  return {
+    className: "gate" + (pass ? " pass" : active ? " active" : ""),
+    text: s.completed ? "搞定" : s.lastTestPassed ? "测过了 ✓" : active
+      ? (activity.kind === "checking" ? "正在核对 · 有新输出" : "正在执行 · 有输出")
+      : supervisorStatusText(status),
+  };
+}
 function renderGate() {
-  const s = latestGateState || {};
   const gate = $("gate");
   const gateText = $("gateText");
-  const pass = s.completed || s.lastTestPassed;
-  const active = !pass && gateActivity && gateActivity.until > Date.now();
-  gate.className = "gate" + (pass ? " pass" : active ? " active" : "");
-  gateText.textContent = s.completed ? "搞定" : s.lastTestPassed ? "测过了 ✓" : active
-    ? (gateActivity.kind === "checking" ? "正在核对" : "正在执行 · 有输出")
-    : "核对已静默";
+  const presentation = gatePresentation(latestGateState, supervisorStatus, gateActivity);
+  gate.className = presentation.className;
+  gateText.textContent = presentation.text;
 }
 function hasVisibleTerminalOutput(data) {
   // 仅有光标移动/颜色控制符不算新输出，避免 TUI 的无意义重绘一直点亮状态。
   return String(data || "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\r\n]/g, "").trim().length > 0;
 }
 
-function handle(e) {
+function showSuggestion(title, message) {
+  const card = el("suggest");
+  card.replaceChildren();
+  const heading = document.createElement("b");
+  heading.textContent = title;
+  card.append(heading);
+
+  // 监督端偶尔会把“1) … 2) …”写成一个长段落。无论模型是否遵守换行，
+  // 都把按序编号的动作拆开，保证右侧面板按执行顺序可扫读。
+  const content = String(message || "").trim()
+    .replace(/\s+(?=(?:\d{1,2}[.、)）])\s+)/g, "\n");
+  for (const line of content.split(/\n+/).map((item) => item.trim()).filter(Boolean)) {
+    const row = document.createElement("div");
+    row.className = /^(?:\d{1,2}[.、)）])\s+/.test(line) ? "suggest-step" : "suggest-line";
+    row.textContent = line;
+    card.append(row);
+  }
+}
+
+function objectivePresentation(event) {
+  if (event?.status === "reached") return { life: "搞定，可以接着来", title: "", message: "" };
+  const reason = String(event?.reason || "").trim();
+  if (reason.startsWith("【必须用户参与｜")) {
+    return { life: "确实需要你参与", title: "确实需要你参与", message: reason };
+  }
+  if (/已达到你配置的自动重做预算/.test(reason)) {
+    return { life: "已按你的重做预算暂停", title: "已按你的设置暂停", message: reason };
+  }
+  return {
+    life: "监督已暂停 · 查看原因",
+    title: "监督已暂停",
+    message: reason || "监督已暂停，任务进度已保留。",
+  };
+}
+
+function handle(e, { fromHistory = false } = {}) {
   // SSE 是全局通道；旧会话关闭时迟到的监督事件不能污染刚创建的新会话。
   if (e.runToken && e.runToken !== activeRunToken) return;
   switch (e.kind) {
@@ -152,32 +381,48 @@ function handle(e) {
       if (e.sub === "text") {
         const text = typeof e.text === "string" ? e.text : "";
         if (!text) break; // 空增量不能被 += 隐式转成 "null" / "undefined"
-        noteGateActivity("checking");
+        noteGateActivity("checking", fromHistory);
         (supMsg ||= el("msg")).textContent += text;
         if (atBottom(supFeed)) supFeed.scrollTop = supFeed.scrollHeight;
       }
-      else if (e.sub === "tool") { noteGateActivity("checking"); supMsg = null; el("act", toolCN(e.text)); }
-      else if (e.sub === "tool-result") { noteGateActivity("checking"); supMsg = null; el("act", toolCN(e.text) + " · 查过了"); }
+      else if (e.sub === "tool") { noteGateActivity("checking", fromHistory); supMsg = null; el("act", toolCN(e.text)); }
+      else if (e.sub === "tool-result") { noteGateActivity("checking", fromHistory); supMsg = null; el("act", toolCN(e.text) + " · 查过了"); }
       else if (e.sub === "turn") {
+        noteGateActivity("checking", fromHistory);
         supMsg = null; el("rule"); el("act", e.text);
         if ((e.text || "").startsWith("要做的：") && !embeddedThread) document.title = `${e.text.slice(4, 28)} · goal-mode-pi`;
       }
-      else if (e.sub === "suggest") { supMsg = null; const d = el("suggest"); d.innerHTML = "<b>我的建议</b>"; d.append(e.text || ""); }
+      else if (e.sub === "suggest") { supMsg = null; showSuggestion("代理命令", e.text); }
       break;
-    case "drive": { supMsg = null; el("rule"); const d = el("suggest"); d.innerHTML = `<b>${e.round === 0 ? "开工前先把方向对齐" : `让它照建议重做（第 ${e.round} 次）`}</b>`; break; }
-    case "state": renderState(e.state); break;
-    case "objective": $("life").textContent = e.status === "reached" ? "搞定，可以接着来" : "卡住了，等你看看"; renderState(e.state); el("rule"); break;
-    case "done": $("life").textContent = "停了"; clearGateActivity(); renderState(e.state); break;
+    case "supervisor-status": setSupervisorStatus(e, e.snapshotVersion); break;
+    case "drive": { supMsg = null; el("rule"); showSuggestion(e.round === 0 ? "开工前先把方向对齐" : `继续推进（第 ${e.round} 次）`); break; }
+    case "state": if (!fromHistory) renderState(e.state, e.snapshotVersion); break;
+	case "objective": {
+	  const presentation = objectivePresentation(e);
+      if (!fromHistory && renderState(e.state, e.snapshotVersion)) {
+		$("life").textContent = presentation.life;
+      }
+      el("rule");
+	  if (e.status !== "reached") showSuggestion(presentation.title, presentation.message);
+      break;
+	}
+    case "done":
+      if (!fromHistory && renderState(e.state, e.snapshotVersion)) {
+        $("life").textContent = "停了";
+        setSupervisorStatus({ phase: "stopped", busy: false });
+        clearGateActivity();
+      }
+      break;
     case "log":
       // 旧版会话历史里可能保存了“固定 4 轮后停手”。该机制已废弃，恢复历史时不能继续把它显示成当前规则。
       if (e.level === "warn" && !/已自动重做\s*4\s*轮仍未达标，停手等你介入/.test(e.text || "")) { supMsg = null; el("act", "⚠ " + (e.text || "")); }
       break;
     case "history-changed": onHistoryChanged(e.cwd); break;
-    case "queue-snapshot": onQueueChanged(e.queueId, e.snapshot, e.stats); break;
+    case "queue-snapshot": onQueueChanged(e.cwd, e.queueId, e.snapshot, e.stats); break;
     case "queue-item":
-    case "queue-rate-limit":
-    case "queue-needs-attention": onQueueChanged(e.queueId); break;
-    case "term": if (term) { term.write(e.data || ""); if (hasVisibleTerminalOutput(e.data)) noteGateActivity("executing"); noteTermActivity(); } break;
+    case "queue-needs-attention": onQueueChanged(e.cwd, e.queueId); break;
+    case "queue-deleted": onQueueDeleted(e.cwd, e.queueId); break;
+    case "term": if (term) { term.write(e.data || ""); if (hasVisibleTerminalOutput(e.data)) noteGateActivity("executing", fromHistory); noteTermActivity(); } break;
     case "term-reset": if (term) term.reset(); break;
     case "loop": handleLoop(e); break;
     case "queue": renderQueue(e.items || []); break;
@@ -187,7 +432,7 @@ function handleLoop(e) {
   supMsg = null;
   if (e.sub === "discover-start") { el("rule"); el("act", "在看这个项目里有什么活要干…"); }
   else if (e.sub === "discovered") el("act", `找到 ${e.added} 件要干的（一共 ${e.pending} 件待办）`);
-  else if (e.sub === "goal-start") { el("rule"); const d = el("suggest"); d.innerHTML = `<b>第 ${e.index}/${e.total} 件</b>`; d.append(" " + e.goal); $("life").textContent = `干活中 · 第 ${e.index}/${e.total} 件`; }
+  else if (e.sub === "goal-start") { el("rule"); showSuggestion(`第 ${e.index}/${e.total} 件`, e.goal); $("life").textContent = `干活中 · 第 ${e.index}/${e.total} 件`; }
   else if (e.sub === "goal-done") el("act", e.status === "done" ? "搞定 ✓" : "卡住了，先放收件箱");
   else if (e.sub === "round-done") { el("rule"); el("act", `这批结束：搞定 ${e.done} 件，卡住 ${e.blocked} 件，保留待办 ${e.paused || 0} 件。我没帮你提交，你过一眼。`); $("life").textContent = "这批结束了"; }
 }
@@ -202,38 +447,130 @@ function renderQueue(items) {
     box.appendChild(s);
   }
 }
-function renderState(s) {
+function renderState(s, snapshotVersion) {
+  if (!acceptSupervisorSnapshotVersion(snapshotVersion)) return false;
   latestGateState = s;
   const p = s.progress ?? 0;
   $("progress").textContent = p + "%";
   $("barfill").style.width = p + "%";
   renderGate();
+  return true;
 }
-new EventSource("/events").onmessage = (m) => { try { handle(JSON.parse(m.data)); } catch {} };
+function handleLiveEvent(event) {
+  if (restoringSupervisorRunToken && event?.runToken === restoringSupervisorRunToken) {
+    bufferedSupervisorLiveEvents.push(event);
+    return;
+  }
+  handle(event);
+}
+async function resyncSupervisorAfterEventReconnect() {
+  // SSE 会自动重连，但断线期间的 status/state 事件不会重放。以 active-run 的
+  // 权威快照补齐缺口；捕获四元组避免迟到 HTTP 响应污染已切换的项目/会话。
+  const expectedMode = mode;
+  const expectedCwd = current;
+  const expectedSessionId = activeSessionId;
+  const expectedRunToken = activeRunToken;
+  if (expectedMode !== "live" || !expectedCwd || !expectedSessionId || !expectedRunToken) return;
+  // 重连成功不代表快照请求也必然成功；generation 切换会短暂返回 503。
+  // 复用现成的有界重试，避免一次瞬时失败让旧 idle 状态永久留在界面。
+  const owner = await discoverActiveSessionRun(expectedCwd, expectedSessionId);
+  if (mode !== expectedMode || current !== expectedCwd || activeSessionId !== expectedSessionId
+    || activeRunToken !== expectedRunToken || owner.status !== "active" || owner.runToken !== expectedRunToken) return;
+  if (owner.supervisorStatus) {
+    handleLiveEvent({
+      kind: "supervisor-status",
+      ...owner.supervisorStatus,
+      snapshotVersion: owner.supervisorSnapshotVersion,
+      runToken: expectedRunToken,
+    });
+  }
+  if (owner.supervisorState) {
+    handleLiveEvent({
+      kind: "state",
+      state: owner.supervisorState,
+      snapshotVersion: owner.supervisorSnapshotVersion,
+      runToken: expectedRunToken,
+    });
+  }
+}
+function resyncVisibleProjectAfterEventReconnect() {
+  if (embeddedThread) return;
+  const path = threadCwd();
+  if (!path || !projects.some((project) => project.path === path)) return;
+  void loadHistory(path);
+  void loadQueues(path);
+}
+const supervisorEventSource = new EventSource("/events");
+supervisorEventSource.onmessage = (m) => { try { handleLiveEvent(JSON.parse(m.data)); } catch {} };
+supervisorEventSource.onopen = () => {
+  void resyncSupervisorAfterEventReconnect();
+  resyncVisibleProjectAfterEventReconnect();
+};
 
 async function restoreSupervisorHistory(sessionId, runToken, expectedCwd) {
-  const stillCurrent = () => mode === "live" && activeRunToken === runToken && current === expectedCwd;
+  clearTimeout(supervisorHistoryRetryTimer);
+  supervisorHistoryRetryTimer = null;
+  const generation = ++supervisorHistoryRestoreGeneration;
+  // 历史内容属于 cwd + session，但一次请求仍要绑定发起它的 runtime generation：
+  // 旧请求即使稍后“切回”同一 token 也不能覆盖新恢复。连接换代由 4410 分支
+  // 使用新 token 显式重发本函数，而不是放宽迟到响应的写入条件。
+  const stillCurrent = () => generation === supervisorHistoryRestoreGeneration
+    && mode === "live" && activeSessionId === sessionId
+    && activeRunToken === runToken && current === expectedCwd;
   if (!expectedCwd || !sessionId || !stillCurrent()) return;
+  restoringSupervisorRunToken = runToken;
+  bufferedSupervisorLiveEvents = [];
+  let replayedHistoryEvents = [];
   try {
-    const r = await fetch(`/supervisor-history?cwd=${encodeURIComponent(expectedCwd)}&id=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
-    if (!r.ok || !stillCurrent()) return;
-    const history = await r.json();
+    let history;
+    let lastError;
+    for (const retryDelay of [0, 200, 600, 1200, 2500]) {
+      if (retryDelay) await new Promise((resolve) => setTimeout(resolve, retryDelay));
+      if (!stillCurrent()) return;
+      try {
+        const r = await fetch(`/supervisor-history?cwd=${encodeURIComponent(expectedCwd)}&id=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+        if (!r.ok) throw new Error(`supervisor history ${r.status}`);
+        history = await r.json();
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!history) throw lastError || new Error("supervisor history unavailable");
     if (!stillCurrent()) return;
+    replayedHistoryEvents = Array.isArray(history.events) ? history.events : [];
     supFeed.innerHTML = "";
     supMsg = null;
     if (history.truncated) el("act", `监督历史较长，先显示最近 ${history.events.length} 条`);
-    restoringSupervisorHistory = true;
-    try {
-      for (const event of history.events || []) {
-        if (!stillCurrent()) return;
-        handle(event);
-      }
-    } finally { restoringSupervisorHistory = false; }
+    for (const event of replayedHistoryEvents) {
+      if (!stillCurrent()) return;
+      handle(event, { fromHistory: true });
+    }
     if (!stillCurrent()) return;
     supMsg = null;
     el("rule");
     el("act", "监督记录已恢复 · 下面继续跟进");
-  } catch {}
+  } catch {
+    if (stillCurrent()) {
+      supFeed.innerHTML = "";
+      supMsg = null;
+      el("act", "监督记录暂时没加载出来，正在自动重试…");
+      supervisorHistoryRetryTimer = setTimeout(() => {
+        supervisorHistoryRetryTimer = null;
+        if (stillCurrent()) void restoreSupervisorHistory(sessionId, runToken, expectedCwd);
+      }, 3000);
+    }
+  }
+  finally {
+    if (generation !== supervisorHistoryRestoreGeneration) return;
+    // 没有稳定 event cursor 时绝不按内容猜测去重。相同文本可能是两次真实核查；
+    // 宁可极窄竞态下重复一条，也不能把刚到的监督事件静默删掉。
+    const liveEvents = bufferedSupervisorLiveEvents;
+    bufferedSupervisorLiveEvents = [];
+    restoringSupervisorRunToken = "";
+    if (!stillCurrent()) return;
+    for (const event of liveEvents) handle(event);
+  }
 }
 
 // 思维链不是“信我就行”的绿灯：轮询执行端落下的结构化决策轨迹，在右栏可展开审计。
@@ -329,6 +666,139 @@ addEventListener("drop", (e) => e.preventDefault());
 // ============ 终端 ============
 let term = null, fit = null, ws = null, ro = null, mode = null;
 let fitPending = false, lastW = 0, lastH = 0;
+let executorTranscriptState = null;
+let executorTranscriptRequestVersion = 0;
+let executorTranscriptRefreshTimer = null;
+let executorTranscriptUserClosed = false;
+
+function stopExecutorTranscriptRefresh() {
+  clearInterval(executorTranscriptRefreshTimer);
+  executorTranscriptRefreshTimer = null;
+}
+
+function setExecutorTranscriptOpen(open, { userInitiated = false } = {}) {
+  const panel = $("executorTranscript");
+  const toggle = $("executorTranscriptToggle");
+  if (!panel || !toggle || !executorTranscriptState) return;
+  if (userInitiated) executorTranscriptUserClosed = !open;
+  panel.hidden = !open;
+  toggle.textContent = open ? "实时终端" : "真实记录";
+  stopExecutorTranscriptRefresh();
+  if (open && !executorTranscriptState.loadedOlder) {
+    executorTranscriptRefreshTimer = setInterval(() => {
+      if (!$("executorTranscript").hidden) void loadExecutorTranscriptPage({ refresh: true });
+    }, 3000);
+  }
+  if (!open) {
+    scheduleFit();
+    try { term && term.focus(); } catch {}
+  }
+}
+
+function resetExecutorTranscript() {
+  executorTranscriptRequestVersion++;
+  stopExecutorTranscriptRefresh();
+  executorTranscriptState = null;
+  executorTranscriptUserClosed = false;
+  $("executorTranscript").hidden = true;
+  $("executorTranscriptToggle").hidden = true;
+  $("executorTranscriptToggle").textContent = "真实记录";
+  $("executorTranscriptTitle").textContent = "真实会话记录";
+  $("executorTranscriptBody").replaceChildren();
+  $("executorTranscriptEarlier").hidden = true;
+}
+
+function executorMessageNode(message) {
+  const article = document.createElement("article");
+  article.className = `executor-message ${message.role || ""}`;
+  const role = document.createElement("div");
+  role.className = "executor-message-role";
+  role.textContent = message.role === "user" ? "用户消息" : "执行端消息";
+  const text = document.createElement("div");
+  text.className = "executor-message-text";
+  text.textContent = message.text || (message.tools ? "执行端调用了工具" : "空消息");
+  article.append(role, text);
+  if (message.tools) {
+    const tools = document.createElement("div");
+    tools.className = "executor-message-tools";
+    tools.textContent = `真实工具调用 ${message.tools} 次`;
+    article.appendChild(tools);
+  }
+  return article;
+}
+
+async function loadExecutorTranscriptPage({ before, prepend = false, refresh = false } = {}) {
+  const state = executorTranscriptState;
+  if (!state || state.loading || (refresh && state.loadedOlder)) return;
+  state.loading = true;
+  const requestVersion = ++executorTranscriptRequestVersion;
+  try {
+    const cursor = Number.isInteger(before) ? `&before=${before}` : "";
+    const response = await fetch(`/transcript?cwd=${encodeURIComponent(state.cwd)}&id=${encodeURIComponent(state.sessionId)}${cursor}`, {
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error(`transcript ${response.status}`);
+    const page = await response.json();
+    if (executorTranscriptState !== state || requestVersion !== executorTranscriptRequestVersion) return;
+    const messages = Array.isArray(page.messages) ? page.messages : [];
+    const fingerprint = JSON.stringify(messages);
+    if (!prepend && refresh && fingerprint === state.fingerprint) return;
+    const body = $("executorTranscriptBody");
+    const fragment = document.createDocumentFragment();
+    for (const message of messages) fragment.appendChild(executorMessageNode(message));
+    if (prepend) {
+      const previousHeight = body.scrollHeight;
+      body.prepend(fragment);
+      body.scrollTop += body.scrollHeight - previousHeight;
+      state.loadedOlder = true;
+      stopExecutorTranscriptRefresh();
+    } else {
+      body.replaceChildren(fragment);
+      if (!messages.length) {
+        const empty = document.createElement("div");
+        empty.className = "executor-transcript-empty";
+        empty.textContent = "会话文件已经建立，正在等待第一条真实消息落盘…";
+        body.appendChild(empty);
+      }
+      body.scrollTop = body.scrollHeight;
+      state.fingerprint = fingerprint;
+    }
+    state.before = page.before;
+    state.total = Number(page.total || messages.length);
+    $("executorTranscriptTitle").textContent = `真实会话记录 · ${state.total} 条`;
+    $("executorTranscriptEarlier").hidden = state.before == null;
+  } catch {
+    if (executorTranscriptState !== state || requestVersion !== executorTranscriptRequestVersion) return;
+    const body = $("executorTranscriptBody");
+    if (!body.children.length) {
+      const empty = document.createElement("div");
+      empty.className = "executor-transcript-empty";
+      empty.textContent = "真实记录暂时没加载出来，实时终端和后台任务不受影响。";
+      body.appendChild(empty);
+    }
+  } finally {
+    if (executorTranscriptState === state) state.loading = false;
+  }
+}
+
+async function restoreExecutorTranscript(cwd, sessionId) {
+  resetExecutorTranscript();
+  executorTranscriptState = { cwd, sessionId, before: null, total: 0, fingerprint: "", loadedOlder: false, loading: false };
+  $("executorTranscriptToggle").hidden = false;
+  const loading = document.createElement("div");
+  loading.className = "executor-transcript-empty";
+  loading.textContent = "正在读取真实会话记录…";
+  $("executorTranscriptBody").appendChild(loading);
+  setExecutorTranscriptOpen(true);
+  await loadExecutorTranscriptPage();
+}
+
+$("executorTranscriptToggle").onclick = () => setExecutorTranscriptOpen($("executorTranscript").hidden, { userInitiated: true });
+$("executorTranscriptClose").onclick = () => setExecutorTranscriptOpen(false, { userInitiated: true });
+$("executorTranscriptEarlier").onclick = () => {
+  const before = executorTranscriptState?.before;
+  if (Number.isInteger(before)) void loadExecutorTranscriptPage({ before, prepend: true });
+};
 
 // —— 启动遮罩：pi 冷启动那坨噪音藏在优雅加载态后面，输出稳定后淡出并清屏，露出干净提示符 ——
 let booting = false, bootTimer = null, bootHardTimer = null;
@@ -359,7 +829,13 @@ function finishBoot() {
   const b = $("termBoot");
   b.classList.add("fading");
   setTimeout(() => { b.hidden = true; b.classList.remove("fading"); }, 240);
-  try { term && term.focus(); } catch {} // 遮罩散去立刻把焦点交给终端，否则续接后要手点一下才能打字
+  // 已有会话的真实记录是详情页的默认内容。启动/接管期间即使发生过一次迟到的
+  // 终端状态更新，也不能让用户最后只看到没有回放能力的空 PTY；用户主动选择
+  // “看实时终端”后则尊重这个选择。
+  if (executorTranscriptState && !executorTranscriptUserClosed) setExecutorTranscriptOpen(true);
+  if (!executorTranscriptState || executorTranscriptUserClosed) {
+    try { term && term.focus(); } catch {} // 遮罩散去立刻把焦点交给终端，否则续接后要手点一下才能打字
+  }
 }
 function scheduleFit() {
   if (fitPending || !fit || !term) return;
@@ -502,8 +978,8 @@ async function loadProjects(attempt = 0) {
       projectsLoadState = "retrying";
       renderSidebar();
       const delay = [200, 500, 1000, 2000][attempt];
-      setTimeout(() => void loadProjects(attempt + 1), delay);
-      return;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      return loadProjects(attempt + 1);
     }
     projectsLoadState = "error";
     renderSidebar();
@@ -611,6 +1087,8 @@ function selectProject(path) {
 // 项目主页（历史 + 两个开跑按钮）。走"结束，回项目"或添加新项目时进。
 function showHome(path) {
   if (mode) stopRun();
+  activeQueueContext = null;
+  $("queueContextView").hidden = true;
   current = path;
   localStorage.setItem("gm.proj", path);
   renderSidebar();
@@ -622,6 +1100,7 @@ function showHome(path) {
   $("queue").hidden = true;
   $("statusBar").hidden = true;
   $("rechoose").hidden = true;
+  updateQueueReturnEntry();
   $("cwd").textContent = "";
   $("life").classList.remove("on");
   $("projName").textContent = p ? p.name : path.split("/").pop();
@@ -674,8 +1153,10 @@ const historyRefreshTimers = new Map();
 const historyRequestVersion = new Map();
 // 历史变了直接读该项目：不再先绕行 /projects。高频状态事件合并为一次刷新。
 function onHistoryChanged(cwd) {
+  if (embeddedThread) return;
   const project = projects.find((p) => p.path === cwd);
-  if (cwd !== current && !project?.history?.length) return; // 懒加载项目没有展开过历史，无需为它阻塞 UI
+  const visibleCwd = threadCwd();
+  if (cwd !== current && cwd !== visibleCwd && !project?.history?.length) return; // 真正后台且从未展开的项目继续懒加载
   if (historyRefreshTimers.has(cwd)) return;
   historyRefreshTimers.set(cwd, setTimeout(() => {
     historyRefreshTimers.delete(cwd);
@@ -683,30 +1164,59 @@ function onHistoryChanged(cwd) {
   }, 50));
 }
 
-// ============ 渐进式批处理队列 ============
+// ============ 普通会话派发队列 ============
 const queueRefreshTimers = new Map();
 const queueRequestVersion = new Map();
+const queueProjectCwds = new Map();
 const expandedQueues = new Set();
+const editingQueues = new Set();
+const QUEUE_TRANSPORT_RETRY_DELAYS = [0, 250, 900];
+const QUEUE_TRANSPORT_ERROR = "本地队列服务暂时没有响应，已自动重试；队列数据不会丢失，请稍后再试";
 
 const QUEUE_STATE_CN = {
-  draft: "草稿", ready: "待开始", running: "运行中", pausing: "正在暂停", paused: "已暂停",
-  needs_attention: "需要处理", cancelling: "正在取消", cancelled: "已取消", completed: "已完成",
-  completed_with_waivers: "完成（含人工放行）",
+  ready: "等待启动", dispatching: "按并发上限启动中", paused: "已暂停启动", needs_attention: "启动失败",
+  cancelling: "正在取消未启动项", cancelled: "未启动项已取消", dispatched: "全部会话已启动",
 };
 const ITEM_STATE_CN = {
-  pending: "等待", leased: "已领取", running: "执行中", validating: "校验中", reviewing: "复核中",
-  retry_wait: "等待重试", verified: "已验证", blocked: "已阻塞", waived: "人工放行", cancelled: "已取消",
+  pending: "等待启动", dispatching: "正在启动会话", dispatched: "会话已启动", dispatch_failed: "启动失败", cancelled: "已取消",
 };
-const QUEUE_TERMINAL = new Set(["cancelled", "completed", "completed_with_waivers"]);
+const QUEUE_TERMINAL = new Set(["cancelled", "dispatched"]);
+
+function queueCanEdit(queue) {
+  return !queue.legacy
+    && queue.editable !== false
+    && ["ready", "paused", "needs_attention"].includes(queue.state)
+    && Number(queue.stats?.pending || 0) > 0
+    && Number(queue.stats?.dispatching || 0) === 0;
+}
+
+function isQueueTransportError(error) {
+  return error instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(String(error?.message || error || ""));
+}
+
+async function fetchQueueWithRetry(url, options = {}) {
+  let lastError;
+  for (const delay of QUEUE_TRANSPORT_RETRY_DELAYS) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      return await fetch(url, options);
+    } catch (error) {
+      if (!isQueueTransportError(error)) throw error;
+      lastError = error;
+    }
+  }
+  throw Object.assign(new Error(QUEUE_TRANSPORT_ERROR), { cause: lastError });
+}
 
 async function loadQueues(path) {
   const version = (queueRequestVersion.get(path) || 0) + 1;
   queueRequestVersion.set(path, version);
   try {
-    const r = await fetch(`/queues?cwd=${encodeURIComponent(path)}`, { cache: "no-store" });
+    const r = await fetchQueueWithRetry(`/queues?cwd=${encodeURIComponent(path)}`, { cache: "no-store" });
     if (!r.ok) throw new Error(`queues ${r.status}`);
     const body = await r.json();
     if (queueRequestVersion.get(path) !== version) return;
+    if (body.cwd) queueProjectCwds.set(path, body.cwd);
     const project = projects.find((p) => p.path === path);
     if (project) project.queues = Array.isArray(body.queues) ? body.queues : [];
     if (path === current && !$("projHome").hidden) renderProjectQueues();
@@ -715,15 +1225,32 @@ async function loadQueues(path) {
   }
 }
 
-function onQueueChanged(queueId, snapshot, stats) {
-  let path = projects.find((p) => (p.queues || []).some((q) => q.id === queueId))?.path;
-  if (!path && current && !$("projHome").hidden) path = current;
+function onQueueChanged(eventCwd, queueId, snapshot, stats) {
+  if (embeddedThread) return;
+  if (activeQueueContext && activeQueueContext.queueId === queueId
+    && (!eventCwd || eventCwd === activeQueueContext.cwd)) {
+    if (snapshot?.state) activeQueueContext.queueState = snapshot.state;
+    clearTimeout(queueContextRefreshTimer);
+    queueContextRefreshTimer = setTimeout(() => {
+      queueContextRefreshTimer = null;
+      void loadQueueContextView();
+    }, 80);
+  }
+  let path = projects.find((p) => p.path === eventCwd
+    || queueProjectCwds.get(p.path) === eventCwd
+    || (p.queues || []).some((q) => q.id === queueId && (!eventCwd || q.cwd === eventCwd)))?.path;
+  // v2 事件都有 cwd；仅为旧事件保留当前项目兜底，不能把其它项目的事件
+  // 因为“当前页面恰好打开”而错误写进当前项目。
+  if (!path && !eventCwd && current && !$("projHome").hidden) path = current;
   if (!path) return;
   const project = projects.find((p) => p.path === path);
+  const old = (project?.queues || []).find((q) => q.id === queueId);
+  const previousDispatched = Number(old?.stats?.dispatched || 0);
+  const nextStats = stats || old?.stats || {};
   if (snapshot && project) {
-    const old = (project.queues || []).find((q) => q.id === queueId);
-    const summary = { ...snapshot, items: undefined, stats: stats || old?.stats || {} };
+    const summary = { ...snapshot, items: undefined, stats: nextStats };
     project.queues = [summary, ...(project.queues || []).filter((q) => q.id !== queueId)];
+    if (Number(nextStats.dispatched || 0) > previousDispatched) onHistoryChanged(path);
     if (path === current) renderProjectQueues();
   }
   if (queueRefreshTimers.has(path)) return;
@@ -731,6 +1258,25 @@ function onQueueChanged(queueId, snapshot, stats) {
     queueRefreshTimers.delete(path);
     void loadQueues(path);
   }, 80));
+}
+
+function onQueueDeleted(eventCwd, queueId) {
+  if (embeddedThread) return;
+  expandedQueues.delete(queueId);
+  const path = projects.find((p) => p.path === eventCwd
+    || queueProjectCwds.get(p.path) === eventCwd
+    || (p.queues || []).some((queue) => queue.id === queueId))?.path;
+  if (path) {
+    const project = projects.find((p) => p.path === path);
+    if (project) project.queues = (project.queues || []).filter((queue) => queue.id !== queueId);
+    if (path === current && !$("projHome").hidden) renderProjectQueues();
+  }
+  if (activeQueueContext?.queueId === queueId
+    && (!eventCwd || activeQueueContext.cwd === eventCwd)) {
+    clearTimeout(queueContextRefreshTimer);
+    queueContextRefreshTimer = null;
+    showQueueContextError("来源队列已删除；当前普通会话仍然保留，不受影响。");
+  }
 }
 
 function showQueueError(message) {
@@ -743,10 +1289,180 @@ function showQueueError(message) {
 
 function queueButton(text, action, cls = "") {
   const button = document.createElement("button");
+  button.type = "button";
   button.className = `batch-btn${cls ? ` ${cls}` : ""}`;
   button.textContent = text;
   button.onclick = (event) => { event.stopPropagation(); void action(button); };
   return button;
+}
+
+function sameQueueOrigin(left, right) {
+  return !!left && !!right && left.cwd === right.cwd && left.queueId === right.queueId && left.itemId === right.itemId;
+}
+
+function openQueueContextView(origin) {
+  const normalized = normalizeQueueOrigin(origin);
+  if (!normalized) return;
+  queueContextReturnView = activeThreadView;
+  activeQueueContext = normalized;
+  $("mainContent").hidden = true;
+  $("threadFrames").classList.remove("active");
+  $("queueContextView").hidden = false;
+  $("queueReturn").hidden = true;
+  $("rechoose").hidden = true;
+  $("queueContextTitle").textContent = normalized.queueTitle || "来源队列";
+  $("queueContextState").textContent = QUEUE_STATE_CN[normalized.queueState] || normalized.queueState || "读取中";
+  renderSidebar();
+  $("queueContextBack").focus();
+  void loadQueueContextView();
+}
+
+function closeQueueContextView() {
+  const returnView = queueContextReturnView !== "main" && !$(queueContextReturnView) ? "main" : queueContextReturnView;
+  activateThreadView(returnView);
+}
+
+function showQueueContextError(error) {
+  if (!activeQueueContext) return;
+  let node = $("queueContextBody").querySelector(".queue-context-error");
+  if (!node) {
+    node = document.createElement("div");
+    node.className = "queue-context-error";
+    $("queueContextBody").prepend(node);
+  }
+  node.textContent = error instanceof Error ? error.message : String(error);
+}
+
+async function runQueueContextAction(action, body = {}) {
+  const origin = activeQueueContext;
+  if (!origin) return;
+  try {
+    await queueActionAt(origin.cwd, origin.queueId, action, body);
+    if (sameQueueOrigin(activeQueueContext, origin)) await loadQueueContextView();
+  } catch (error) {
+    if (sameQueueOrigin(activeQueueContext, origin)) showQueueContextError(error);
+  }
+}
+
+async function loadQueueContextView() {
+  const origin = activeQueueContext;
+  if (!origin) return;
+  clearTimeout(queueContextRefreshTimer);
+  queueContextRefreshTimer = null;
+  const version = ++queueContextRequestVersion;
+  const bodyNode = $("queueContextBody");
+  const loading = document.createElement("div");
+  loading.className = "queue-context-note";
+  loading.textContent = "正在读取队列状态…";
+  bodyNode.replaceChildren(loading);
+  try {
+    const queueUrl = `/queues/${encodeURIComponent(origin.queueId)}?cwd=${encodeURIComponent(origin.cwd)}&offset=0&limit=1`;
+    const itemUrl = `/queues/${encodeURIComponent(origin.queueId)}/items/${encodeURIComponent(origin.itemId)}?cwd=${encodeURIComponent(origin.cwd)}`;
+    const [queueResponse, itemResponse] = await Promise.all([
+      fetch(queueUrl, { cache: "no-store" }),
+      fetch(itemUrl, { cache: "no-store" }),
+    ]);
+    const [queueBody, itemBody] = await Promise.all([
+      queueResponse.json().catch(() => ({})),
+      itemResponse.json().catch(() => ({})),
+    ]);
+    if (!queueResponse.ok) throw new Error(queueBody.error || `队列读取失败 ${queueResponse.status}`);
+    if (!itemResponse.ok) throw new Error(itemBody.error || `来源条目读取失败 ${itemResponse.status}`);
+    if (queueContextRequestVersion !== version || !sameQueueOrigin(activeQueueContext, origin)) return;
+
+    const snapshot = queueBody.snapshot || {};
+    const stats = queueBody.stats || {};
+    const item = itemBody.item || {};
+    const enriched = normalizeQueueOrigin({
+      ...origin,
+      queueTitle: snapshot.title || origin.queueTitle,
+      queueState: snapshot.state || origin.queueState,
+      sourceKey: item.sourceKey || origin.sourceKey,
+    });
+    if (!enriched) throw new Error("来源队列信息不完整");
+    activeQueueContext = enriched;
+    setQueueOriginForView(queueContextReturnView, enriched);
+    $("queueContextTitle").textContent = enriched.queueTitle || "来源队列";
+    $("queueContextState").textContent = QUEUE_STATE_CN[snapshot.state] || snapshot.state || "未知状态";
+
+    const card = document.createElement("article");
+    card.className = "queue-context-card";
+    const meta = document.createElement("div");
+    meta.className = "queue-context-meta";
+    for (const text of [
+      `本队列并发上限 ${snapshot.dispatchConcurrency || 1}`,
+      `累计启动 ${stats.dispatched || 0}/${stats.total || 0}`,
+      `正在启动 ${stats.dispatching || 0}`,
+      `等待启动 ${stats.pending || 0}`,
+      `启动失败 ${stats.dispatchFailed || 0}`,
+      `取消 ${stats.cancelled || 0}`,
+    ]) {
+      const span = document.createElement("span");
+      span.textContent = text;
+      meta.appendChild(span);
+    }
+    const progress = document.createElement("div");
+    progress.className = "batch-progress";
+    progress.title = "会话累计启动进度，不代表任务完成进度";
+    const fill = document.createElement("i");
+    fill.style.width = `${Math.max(0, Math.min(100, Number(stats.progress || 0)))}%`;
+    progress.appendChild(fill);
+
+    const reasonNode = document.createElement("div");
+    reasonNode.className = "batch-reason";
+    reasonNode.hidden = !snapshot.pausedReason;
+    reasonNode.textContent = snapshot.pausedReason || "";
+
+    const controls = document.createElement("div");
+    controls.className = "queue-context-controls";
+    const state = snapshot.state || "";
+    if (state === "ready" || (["paused", "needs_attention"].includes(state) && (stats.pending || 0) > 0)) {
+      controls.appendChild(queueButton(state === "ready" ? "开始派发" : "继续派发", () => runQueueContextAction("start")));
+    }
+    if (state === "dispatching") controls.appendChild(queueButton("停止继续派发", () => runQueueContextAction("stop-dispatch")));
+    if (!QUEUE_TERMINAL.has(state) && state !== "cancelling" && (stats.pending || 0) > 0) {
+      controls.appendChild(queueButton("取消未派发项", async () => {
+        if (confirm("只会取消尚未派发的消息；正在创建及已经创建的普通会话会继续独立运行。确认继续？")) {
+          await runQueueContextAction("cancel-pending");
+        }
+      }, "danger"));
+    }
+    if (item.status === "dispatch_failed" && !QUEUE_TERMINAL.has(state)) {
+      controls.appendChild(queueButton("重试这个条目", () => runQueueContextAction(`items/${item.id}/retry-dispatch`)));
+    }
+    controls.appendChild(queueButton("刷新状态", () => loadQueueContextView()));
+
+    const itemNode = document.createElement("section");
+    itemNode.className = "queue-origin-item";
+    const itemText = document.createElement("div");
+    const itemLabel = document.createElement("div");
+    itemLabel.className = "queue-origin-label";
+    itemLabel.textContent = "创建当前会话的条目";
+    const itemKey = document.createElement("div");
+    itemKey.className = "queue-origin-key";
+    itemKey.textContent = item.sourceKey || item.id || origin.itemId;
+    itemText.append(itemLabel, itemKey);
+    const itemStatus = document.createElement("span");
+    itemStatus.className = "queue-origin-status";
+    itemStatus.textContent = ITEM_STATE_CN[item.status] || item.status || "未知状态";
+    itemNode.append(itemText, itemStatus);
+    if (item.lastError?.message) {
+      const itemError = document.createElement("div");
+      itemError.className = "queue-origin-error";
+      itemError.textContent = item.lastError.message;
+      itemNode.appendChild(itemError);
+    }
+
+    const note = document.createElement("p");
+    note.className = "queue-context-note";
+    note.textContent = "查看和控制队列不会停止当前会话；返回后仍是同一个会话。停止或取消队列也不会终止已经创建的会话。";
+    card.append(meta, reasonNode, progress, controls, itemNode, note);
+    bodyNode.replaceChildren(card);
+  } catch (error) {
+    if (queueContextRequestVersion !== version || !sameQueueOrigin(activeQueueContext, origin)) return;
+    bodyNode.replaceChildren();
+    showQueueContextError(error);
+  }
 }
 
 function renderProjectQueues() {
@@ -756,7 +1472,7 @@ function renderProjectQueues() {
   const queues = [...(project?.queues || [])].sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   if (!queues.length) {
     const d = document.createElement("div"); d.className = "batch-empty";
-    d.textContent = "几百条同类任务，可以拆成一条一条的独立队列执行。";
+    d.textContent = "把多条消息排进来；每条都会创建一个普通新会话。";
     box.appendChild(d); return;
   }
   for (const queue of queues) {
@@ -764,144 +1480,487 @@ function renderProjectQueues() {
     const card = document.createElement("article");
     card.className = `batch-card ${queue.state || ""}`;
     const top = document.createElement("div"); top.className = "batch-top";
-    const title = document.createElement("div"); title.className = "batch-title"; title.textContent = queue.title || "未命名队列"; title.title = queue.id;
+    const title = document.createElement("div"); title.className = "batch-title"; title.textContent = queue.title || "未命名队列"; title.title = queue.error || queue.id;
     const state = document.createElement("span"); state.className = `batch-state ${queue.state || ""}`; state.textContent = QUEUE_STATE_CN[queue.state] || queue.state;
     top.append(title, state);
 
     const meta = document.createElement("div"); meta.className = "batch-meta";
-    const completed = (stats.verified || 0) + (stats.waived || 0);
-    const pieces = [`${completed}/${stats.total || 0} 条`, `验证 ${stats.verified || 0}`, `运行 ${stats.running || 0}`, `重试 ${stats.retryWait || 0}`, `阻塞 ${stats.blocked || 0}`];
-    if (queue.retryAt && Date.parse(queue.retryAt) > Date.now()) pieces.push(`限流冷却至 ${new Date(queue.retryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`);
+    const pieces = queue.legacy
+      ? ["旧版执行型队列（只读）", queue.error || "请重新创建"]
+      : [`本队列并发上限 ${queue.dispatchConcurrency || 1}`, `累计启动 ${stats.dispatched || 0}/${stats.total || 0}`, `正在启动 ${stats.dispatching || 0}`, `等待启动 ${stats.pending || 0}`, `启动失败 ${stats.dispatchFailed || 0}`, `取消 ${stats.cancelled || 0}`];
     for (const text of pieces) { const span = document.createElement("span"); span.textContent = text; meta.appendChild(span); }
-    const progress = document.createElement("div"); progress.className = "batch-progress";
+    const progress = document.createElement("div"); progress.className = "batch-progress"; progress.title = "会话累计启动进度，不代表任务完成进度";
     const fill = document.createElement("i"); fill.style.width = `${Math.max(0, Math.min(100, Number(stats.progress || 0)))}%`; progress.appendChild(fill);
+    const reasonNode = document.createElement("div"); reasonNode.className = "batch-reason"; reasonNode.hidden = !queue.pausedReason; reasonNode.textContent = queue.pausedReason || "";
     const controls = document.createElement("div"); controls.className = "batch-controls";
-    if (queue.state === "ready") controls.appendChild(queueButton("开始", () => queueAction(queue.id, "start")));
-    if (queue.state === "running") {
-      controls.appendChild(queueButton("暂停（当前条收尾）", () => queueAction(queue.id, "pause", { mode: "drain" })));
-      controls.appendChild(queueButton("立即暂停", () => queueAction(queue.id, "pause", { mode: "immediate" })));
+    if (!queue.legacy) {
+      if (queue.state === "ready" || (["paused", "needs_attention"].includes(queue.state) && (stats.pending || 0) > 0)) {
+        controls.appendChild(queueButton(queue.state === "ready" ? "开始派发" : "继续派发", () => queueAction(queue.id, "start")));
+      }
+      if (queue.state === "dispatching") controls.appendChild(queueButton("停止继续派发", () => queueAction(queue.id, "stop-dispatch")));
+      if (!QUEUE_TERMINAL.has(queue.state) && queue.state !== "cancelling" && (stats.pending || 0) > 0) {
+        controls.appendChild(queueButton("取消未派发项", async () => {
+          if (confirm("只会取消尚未派发的消息；正在创建及已经创建的普通会话会继续独立运行。确认继续？")) {
+            await queueAction(queue.id, "cancel-pending");
+          }
+        }, "danger"));
+      }
+      if (queueCanEdit(queue)) controls.appendChild(queueButton(editingQueues.has(queue.id) ? "收起编辑" : "编辑队列", () => {
+        if (editingQueues.has(queue.id)) editingQueues.delete(queue.id);
+        else {
+          editingQueues.add(queue.id);
+          expandedQueues.add(queue.id);
+        }
+        renderProjectQueues();
+      }));
     }
-    if (queue.state === "paused") controls.appendChild(queueButton("继续", () => queueAction(queue.id, "resume")));
-    if (queue.state === "needs_attention") controls.appendChild(queueButton("重试可恢复项", () => queueAction(queue.id, "resume")));
-    if (!QUEUE_TERMINAL.has(queue.state) && queue.state !== "cancelling") controls.appendChild(queueButton("取消整批", () => queueAction(queue.id, "cancel"), "danger"));
     controls.appendChild(queueButton(expandedQueues.has(queue.id) ? "收起条目" : "查看条目", () => {
       expandedQueues.has(queue.id) ? expandedQueues.delete(queue.id) : expandedQueues.add(queue.id);
       renderProjectQueues();
     }));
-
-    if (!QUEUE_TERMINAL.has(queue.state)) {
-      const parallel = document.createElement("label"); parallel.className = "parallel";
-      const check = document.createElement("input"); check.type = "checkbox"; check.checked = Number(queue.configuredConcurrency || 1) > 1;
-      const label = document.createElement("span"); label.textContent = "并行";
-      const select = document.createElement("select");
-      for (const n of [2, 3, 4]) { const option = document.createElement("option"); option.value = String(n); option.textContent = String(n); select.appendChild(option); }
-      select.value = String(Math.max(2, Number(queue.configuredConcurrency || 2)));
-      select.disabled = !check.checked;
-      const update = () => queueAction(queue.id, "parallel", { enabled: check.checked, concurrency: Number(select.value) });
-      check.onchange = () => { select.disabled = !check.checked; void update(); };
-      select.onchange = () => void update();
-      parallel.append(check, label, select);
-      const effective = document.createElement("span"); effective.textContent = `实际 ${queue.effectiveConcurrency || 1}`; parallel.appendChild(effective);
-      controls.appendChild(parallel);
-    }
-    card.append(top, meta, progress, controls);
+    if (queue.deletable) controls.appendChild(queueButton("删除队列", () => deleteQueue(queue), "danger"));
+    card.append(top, meta, reasonNode, progress, controls);
+    if (editingQueues.has(queue.id) && queueCanEdit(queue)) card.appendChild(renderQueueEditor(queue));
     box.appendChild(card);
-    if (expandedQueues.has(queue.id)) void renderQueueDetails(queue.id, card);
+    if (expandedQueues.has(queue.id)) void renderQueueDetails(queue.id, card, queue.state, queue.title);
   }
 }
 
-async function renderQueueDetails(queueId, card) {
-  const loading = document.createElement("div"); loading.className = "batch-detail"; loading.textContent = "正在读取条目…"; card.appendChild(loading);
-  try {
-    const r = await fetch(`/queues/${encodeURIComponent(queueId)}?cwd=${encodeURIComponent(current)}&limit=200`, { cache: "no-store" });
-    if (!r.ok) throw new Error(`queue ${r.status}`);
-    const body = await r.json();
-    if (!expandedQueues.has(queueId) || !card.isConnected) return;
-    loading.replaceChildren();
-    const priority = { blocked: 0, running: 1, validating: 1, reviewing: 1, retry_wait: 2, pending: 3, leased: 3, waived: 4, cancelled: 5, verified: 6 };
-    const items = [...(body.snapshot?.items || [])].sort((a, b) => (priority[a.status] ?? 9) - (priority[b.status] ?? 9));
-    for (const item of items.slice(0, 40)) {
-      const row = document.createElement("div"); row.className = `batch-item ${item.status}`;
-      const key = document.createElement("span"); key.className = "item-key"; key.textContent = item.sourceKey || item.id; key.title = item.lastError?.message || item.sourceKey || item.id;
-      const status = document.createElement("span"); status.className = "item-status"; status.textContent = ITEM_STATE_CN[item.status] || item.status;
-      row.append(key, status);
-      if (item.status === "blocked" || item.status === "waived") row.appendChild(queueButton("重试", () => queueAction(queueId, `items/${item.id}/retry`)));
-      if (["pending", "retry_wait", "blocked"].includes(item.status)) row.appendChild(queueButton("放行", async () => {
-        const reason = prompt("请写明人工放行原因（至少 4 个字）", "已人工核对，接受该条未完成");
-        if (reason) await queueAction(queueId, `items/${item.id}/waive`, { reason });
-      }));
-      loading.appendChild(row);
+function renderQueueEditor(queue) {
+  const path = current;
+  const editor = document.createElement("section");
+  editor.className = "batch-editor";
+  const grid = document.createElement("div"); grid.className = "batch-editor-grid";
+  const titleLabel = document.createElement("label"); titleLabel.className = "batch-editor-field"; titleLabel.textContent = "队列标题";
+  const titleInput = document.createElement("input"); titleInput.value = queue.title || ""; titleInput.maxLength = 160; titleLabel.appendChild(titleInput);
+  const concurrencyLabel = document.createElement("label"); concurrencyLabel.className = "batch-editor-field"; concurrencyLabel.textContent = "本队列并发上限";
+  const concurrency = document.createElement("select");
+  for (let value = 1; value <= 4; value++) {
+    const option = document.createElement("option"); option.value = String(value); option.textContent = String(value);
+    option.selected = value === Number(queue.dispatchConcurrency || 1); concurrency.appendChild(option);
+  }
+  concurrencyLabel.appendChild(concurrency); grid.append(titleLabel, concurrencyLabel);
+  const appendLabel = document.createElement("label"); appendLabel.className = "batch-editor-field";
+  appendLabel.textContent = "公共 Prompt 补充（可选）";
+  const appendPrompt = document.createElement("textarea");
+  appendPrompt.placeholder = "这里的内容会追加到每一条尚未派发的消息末尾；留空则只修改标题和并发数。";
+  appendLabel.appendChild(appendPrompt);
+  const note = document.createElement("div"); note.className = "batch-editor-note";
+  note.textContent = `只会修改 ${Number(queue.stats?.pending || 0)} 条待派发消息。已经启动、正在启动、失败或取消的条目保持原样；单条内容可在下方条目中编辑。`;
+  const error = document.createElement("div"); error.className = "batch-editor-error";
+  const actions = document.createElement("div"); actions.className = "batch-editor-actions";
+  actions.append(
+    queueButton("取消", () => { editingQueues.delete(queue.id); renderProjectQueues(); }),
+    queueButton("保存修改", async () => {
+      const title = titleInput.value.trim();
+      const supplement = appendPrompt.value.trim();
+      if (!title) { error.textContent = "队列标题不能为空"; titleInput.focus(); return; }
+      if (supplement && !confirm(`确认把这段公共 Prompt 追加到 ${Number(queue.stats?.pending || 0)} 条待派发消息？\n\n已经启动的会话不会改变。`)) return;
+      for (const control of editor.querySelectorAll("button, input, select, textarea")) control.disabled = true;
+      error.textContent = "正在保存…";
+      try {
+        await patchQueueAt(path, queue.id, {
+          title,
+          dispatchConcurrency: Number(concurrency.value),
+          ...(supplement ? { appendPrompt: supplement } : {}),
+        });
+        editingQueues.delete(queue.id);
+        if (path === current) renderProjectQueues();
+      } catch (saveError) {
+        for (const control of editor.querySelectorAll("button, input, select, textarea")) control.disabled = false;
+        error.textContent = saveError instanceof Error ? saveError.message : String(saveError);
+      }
+    }),
+  );
+  editor.append(grid, appendLabel, note, error, actions);
+  return editor;
+}
+
+async function renderQueueDetails(queueId, card, knownQueueState, knownQueueTitle = "") {
+  const path = current;
+  const detail = document.createElement("div"); detail.className = "batch-detail"; detail.textContent = "正在读取条目…"; card.appendChild(detail);
+  let offset = 0;
+  const limit = 100;
+  const loadPage = async () => {
+    try {
+      const r = await fetch(`/queues/${encodeURIComponent(queueId)}?cwd=${encodeURIComponent(path)}&offset=${offset}&limit=${limit}`, { cache: "no-store" });
+      const body = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(body.error || `queue ${r.status}`);
+      if (!expandedQueues.has(queueId) || !card.isConnected || path !== current) return;
+      if (offset === 0) detail.replaceChildren();
+      detail.querySelector(".batch-more")?.remove();
+      for (const item of body.snapshot?.items || []) {
+        const row = document.createElement("div"); row.className = `batch-item ${item.status}`;
+        const key = document.createElement("span"); key.className = "item-key"; key.textContent = item.sourceKey || item.id; key.title = item.lastError?.message || item.sourceKey || item.id;
+        const status = document.createElement("span"); status.className = "item-status"; status.textContent = ITEM_STATE_CN[item.status] || item.status;
+        row.append(key, status);
+        const queueState = body.snapshot?.state || knownQueueState;
+        if (item.status === "pending" && ["ready", "paused", "needs_attention"].includes(queueState)) {
+          row.appendChild(queueButton("编辑内容", () => openQueueItemEditor(path, queueId, item, row)));
+        }
+        if (item.status === "dispatch_failed" && !QUEUE_TERMINAL.has(queueState)) row.appendChild(queueButton("重试派发", () => queueAction(queueId, `items/${item.id}/retry-dispatch`)));
+        if (item.status === "dispatched" && item.sessionId) row.appendChild(queueButton("打开会话", () => requestThread(path, item.sessionId, {
+          queueOrigin: { cwd: path, queueId, itemId: item.id, queueTitle: body.snapshot?.title || knownQueueTitle, queueState, sourceKey: item.sourceKey },
+        })));
+        detail.appendChild(row);
+      }
+      offset += body.page?.returned || 0;
+      if (offset < (body.page?.filteredTotal || 0)) {
+        const more = queueButton(`加载更多（还有 ${(body.page.filteredTotal || 0) - offset} 条）`, loadPage);
+        more.classList.add("batch-more");
+        detail.appendChild(more);
+      }
+    } catch (error) {
+      detail.textContent = error instanceof Error ? error.message : "条目读取失败，稍后再展开。";
     }
-    if (items.length > 40) { const more = document.createElement("div"); more.className = "batch-more"; more.textContent = `还有 ${items.length - 40} 条；当前优先显示运行、阻塞和待重试项。`; loading.appendChild(more); }
+  };
+  await loadPage();
+}
+
+async function openQueueItemEditor(path, queueId, item, row) {
+  const detail = row.parentElement;
+  if (!detail) return;
+  const loading = document.createElement("div"); loading.className = "batch-item-editor"; loading.textContent = "正在读取完整消息…";
+  row.replaceWith(loading);
+  try {
+    const response = await fetchQueueWithRetry(`/queues/${encodeURIComponent(queueId)}/items/${encodeURIComponent(item.id)}?cwd=${encodeURIComponent(path)}`, { cache: "no-store" });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || `读取失败 ${response.status}`);
+    const editor = document.createElement("div"); editor.className = "batch-item-editor";
+    const head = document.createElement("div"); head.className = "batch-item-editor-head";
+    const key = document.createElement("strong"); key.textContent = result.item?.sourceKey || item.sourceKey || item.id;
+    const state = document.createElement("span"); state.textContent = "仅修改这条待派发消息";
+    head.append(key, state);
+    const message = document.createElement("textarea"); message.value = result.message || "";
+    const error = document.createElement("div"); error.className = "batch-editor-error";
+    const actions = document.createElement("div"); actions.className = "batch-item-editor-actions";
+    actions.append(
+      queueButton("取消", () => editor.replaceWith(row)),
+      queueButton("保存内容", async () => {
+        if (!message.value.trim()) { error.textContent = "消息不能为空"; message.focus(); return; }
+        for (const control of editor.querySelectorAll("button, textarea")) control.disabled = true;
+        error.textContent = "正在保存…";
+        try {
+          await patchQueueItemAt(path, queueId, item.id, message.value, Number(result.item?.version));
+        } catch (saveError) {
+          for (const control of editor.querySelectorAll("button, textarea")) control.disabled = false;
+          error.textContent = saveError instanceof Error ? saveError.message : String(saveError);
+        }
+      }),
+    );
+    editor.append(head, message, error, actions);
+    loading.replaceWith(editor);
+    message.focus();
+  } catch (error) {
+    loading.textContent = error instanceof Error ? error.message : "完整消息读取失败";
+    loading.appendChild(queueButton("返回", () => loading.replaceWith(row)));
+  }
+}
+
+async function patchQueueAt(path, queueId, patch) {
+  const response = await fetchQueueWithRetry(`/queues/${encodeURIComponent(queueId)}?cwd=${encodeURIComponent(path)}`, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: path, ...patch }),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || `保存失败 ${response.status}`);
+  onQueueChanged(result.snapshot?.cwd || path, queueId, result.snapshot, result.stats);
+  return result;
+}
+
+async function patchQueueItemAt(path, queueId, itemId, message, expectedVersion) {
+  const response = await fetchQueueWithRetry(
+    `/queues/${encodeURIComponent(queueId)}/items/${encodeURIComponent(itemId)}?cwd=${encodeURIComponent(path)}`,
+    {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: path, message, expectedVersion }),
+    },
+  );
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.error || `保存失败 ${response.status}`);
+  onQueueChanged(result.snapshot?.cwd || path, queueId, result.snapshot, result.stats);
+  return result;
+}
+
+async function queueActionAt(path, queueId, action, body = {}) {
+  const actionUrl = `/queues/${encodeURIComponent(queueId)}/${action}?cwd=${encodeURIComponent(path)}`;
+  let r;
+  let hadAmbiguousTransport = false;
+  try {
+    r = await fetch(actionUrl, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: path, ...body }),
+    });
+  } catch (error) {
+    if (!isQueueTransportError(error)) throw error;
+    hadAmbiguousTransport = true;
+    // 控制请求可能已经到达服务端，只是响应途中断开。先读回真实状态，
+    // 不盲目重复 POST；只有 GET 确认仍未生效时才补发一次。
+    const reconciled = await reconcileQueueAction(path, queueId, action);
+    if (reconciled) {
+      onQueueChanged(reconciled.snapshot?.cwd || path, queueId, reconciled.snapshot, reconciled.stats);
+      return reconciled;
+    }
+    try {
+      r = await fetchQueueWithRetry(actionUrl, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: path, ...body }),
+      });
+    } catch (retryError) {
+      const afterRetry = await reconcileQueueAction(path, queueId, action);
+      if (afterRetry) {
+        onQueueChanged(afterRetry.snapshot?.cwd || path, queueId, afterRetry.snapshot, afterRetry.stats);
+        return afterRetry;
+      }
+      throw retryError;
+    }
+  }
+  const result = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const reconciled = hadAmbiguousTransport ? await reconcileQueueAction(path, queueId, action) : null;
+    if (reconciled) {
+      onQueueChanged(reconciled.snapshot?.cwd || path, queueId, reconciled.snapshot, reconciled.stats);
+      return reconciled;
+    }
+    throw new Error(result.error || `请求失败 ${r.status}`);
+  }
+  onQueueChanged(result.snapshot?.cwd || path, queueId, result.snapshot, result.stats);
+  return result;
+}
+
+async function reconcileQueueAction(path, queueId, action) {
+  try {
+    const response = await fetchQueueWithRetry(
+      `/queues/${encodeURIComponent(queueId)}?cwd=${encodeURIComponent(path)}&offset=0&limit=200`,
+      { cache: "no-store" },
+    );
+    if (!response.ok) return null;
+    const result = await response.json();
+    const snapshot = result.snapshot || {};
+    const stats = result.stats || {};
+    const retryMatch = /^items\/([^/]+)\/retry-dispatch$/.exec(action);
+    const applied = action === "start"
+      ? ["dispatching", "dispatched"].includes(snapshot.state)
+      : action === "stop-dispatch"
+        ? ["paused", "needs_attention", "cancelled", "dispatched"].includes(snapshot.state)
+        : action === "cancel-pending"
+          ? Number(stats.pending || 0) === 0
+          : retryMatch
+            ? snapshot.items?.some((item) => item.id === retryMatch[1] && item.status !== "dispatch_failed")
+            : false;
+    return applied ? result : null;
   } catch {
-    loading.textContent = "条目读取失败，稍后再展开。";
+    return null;
   }
 }
 
 async function queueAction(queueId, action, body = {}) {
-  const path = current;
-  try {
-    const r = await fetch(`/queues/${encodeURIComponent(queueId)}/${action}?cwd=${encodeURIComponent(path)}`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ cwd: path, ...body }),
-    });
-    const result = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(result.error || `请求失败 ${r.status}`);
-    onQueueChanged(queueId, result.snapshot);
-  } catch (error) { showQueueError(error instanceof Error ? error.message : String(error)); }
+  try { await queueActionAt(current, queueId, action, body); }
+  catch (error) { showQueueError(error instanceof Error ? error.message : String(error)); }
 }
 
-function parseQueueItems(raw) {
-  const text = raw.trim();
-  if (!text) throw new Error("至少需要一条待处理记录");
-  let values;
-  if (text.startsWith("[")) {
-    values = JSON.parse(text);
-    if (!Array.isArray(values) || !values.length) throw new Error("JSON 必须是非空数组");
-  } else values = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((value) => ({ value }));
-  if (values.length > 10000) throw new Error("单个队列最多 10000 条，请拆成多批");
-  return values.map((value, index) => {
-    const object = value && typeof value === "object" && !Array.isArray(value) ? value : { value };
-    const explicit = typeof object.sourceKey === "string" ? object.sourceKey : typeof object.source_key === "string" ? object.source_key : "";
-    const key = explicit || String(object.id ?? object.key ?? object.name ?? object.value ?? `第 ${index + 1} 条`).slice(0, 200);
-    const payload = "payload" in object && explicit ? object.payload : object;
-    return { sourceKey: key, payload };
+async function deleteQueue(queue) {
+  const path = current;
+  const title = queue.title || queue.id;
+  if (!confirm(
+    `确认删除队列“${title}”？\n\n`
+    + "删除后，它不会再恢复、派发或影响新队列；尚未派发的消息不会再启动。"
+    + "已经创建的普通会话会继续保留且不会被停止。\n\n"
+    + "队列记录会移到本地可恢复备份。"
+  )) return;
+  try {
+    const response = await fetchQueueWithRetry(`/queues/${encodeURIComponent(queue.id)}?cwd=${encodeURIComponent(path)}`, {
+      method: "DELETE",
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || `删除失败 ${response.status}`);
+    onQueueDeleted(result.cwd || path, queue.id);
+  } catch (error) {
+    showQueueError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+const TABLE_QUEUE_PLACEHOLDER = "{{表格队列}}";
+const QUEUE_FILE_HINT = "未选择表格 · .xlsx / .csv";
+let queueSkillRequestVersion = 0;
+let queueSkillCatalog = [];
+let queueSkillCatalogCwd = "";
+let queueSkillCatalogFlight = null;
+let queueSkillMentionRange = null;
+
+function closeQueueSkillMenu() {
+  queueSkillRequestVersion++;
+  queueSkillMentionRange = null;
+  $("queueSkillMenu").hidden = true;
+  $("queueSkillSearch").value = "";
+  $("queueMentionSkill").setAttribute("aria-expanded", "false");
+}
+
+function insertQueuePromptText(text, range = null) {
+  const field = $("queuePrompt");
+  const start = range?.start ?? (Number.isInteger(field.selectionStart) ? field.selectionStart : field.value.length);
+  const end = range?.end ?? (Number.isInteger(field.selectionEnd) ? field.selectionEnd : start);
+  const left = field.value.slice(0, start);
+  const right = field.value.slice(end);
+  const value = `${left && !/[\s([{（，。；、:：]$/.test(left) ? " " : ""}${text}${right && !/^[\s)\]}）,.，。；;:：!?！？、]/.test(right) ? " " : ""}`;
+  field.setRangeText(value, start, end, "end");
+  field.focus();
+  field.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function insertTableQueuePlaceholder() {
+  const field = $("queuePrompt");
+  const existing = field.value.indexOf(TABLE_QUEUE_PLACEHOLDER);
+  if (existing >= 0) {
+    field.focus();
+    field.setSelectionRange(existing, existing + TABLE_QUEUE_PLACEHOLDER.length);
+    $("queueCreateError").textContent = "Prompt 中只需要一个“当前行”插入位置";
+    return;
+  }
+  $("queueCreateError").textContent = "";
+  insertQueuePromptText(TABLE_QUEUE_PLACEHOLDER);
+}
+
+function queueSkillQueryAtCursor() {
+  const field = $("queuePrompt");
+  const cursor = Number.isInteger(field.selectionStart) ? field.selectionStart : field.value.length;
+  const match = /(^|[\s([{（，。；、:：])@([a-zA-Z0-9_.:-]*)$/.exec(field.value.slice(0, cursor));
+  if (!match) return null;
+  const query = match[2] || "";
+  return { start: cursor - query.length - 1, end: cursor, query };
+}
+
+async function loadQueueSkillCatalog() {
+  const path = current;
+  if (!path) return [];
+  if (queueSkillCatalogCwd === path && queueSkillCatalog.length) return queueSkillCatalog;
+  if (queueSkillCatalogFlight?.cwd === path) return queueSkillCatalogFlight.promise;
+  const promise = (async () => {
+    const response = await fetch(`/queues/skills?cwd=${encodeURIComponent(path)}`, { cache: "no-store" });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error || `Skill 读取失败 ${response.status}`);
+    const skills = Array.isArray(body.skills) ? body.skills : [];
+    if (current === path) {
+      queueSkillCatalogCwd = path;
+      queueSkillCatalog = skills;
+    }
+    return skills;
+  })().finally(() => {
+    if (queueSkillCatalogFlight?.promise === promise) queueSkillCatalogFlight = null;
   });
+  queueSkillCatalogFlight = { cwd: path, promise };
+  return promise;
+}
+
+function queueSkillOption(skill, range) {
+  const option = document.createElement("button");
+  option.type = "button";
+  option.className = "queue-skill-option";
+  option.setAttribute("role", "option");
+  const name = document.createElement("strong");
+  name.textContent = `@${skill.name || "skill"}`;
+  const description = document.createElement("span");
+  description.textContent = skill.description || "";
+  option.append(name, description);
+  option.onmousedown = (event) => event.preventDefault();
+  option.onclick = () => {
+    insertQueuePromptText(`@${skill.name}`, range);
+    closeQueueSkillMenu();
+  };
+  return option;
+}
+
+async function showQueueSkillMenu(range = null, { toggle = false, searchQuery } = {}) {
+  const menu = $("queueSkillMenu");
+  const results = $("queueSkillResults");
+  const search = $("queueSkillSearch");
+  const button = $("queueMentionSkill");
+  if (toggle && !menu.hidden) return closeQueueSkillMenu();
+  const requestVersion = ++queueSkillRequestVersion;
+  queueSkillMentionRange = range;
+  menu.hidden = false;
+  button.setAttribute("aria-expanded", "true");
+  const query = String(searchQuery ?? range?.query ?? "").trim().toLowerCase();
+  if (search.value !== String(searchQuery ?? range?.query ?? "")) search.value = String(searchQuery ?? range?.query ?? "");
+  const loading = document.createElement("div");
+  loading.className = "queue-skill-empty";
+  loading.textContent = "正在读取可用 Skill…";
+  results.replaceChildren(loading);
+  if (toggle && !range) requestAnimationFrame(() => search.focus());
+  try {
+    const skills = (await loadQueueSkillCatalog())
+      .filter((skill) => !query || `${skill.name || ""} ${skill.description || ""}`.toLowerCase().includes(query))
+      .sort((left, right) => {
+        const leftPrefix = String(left.name || "").toLowerCase().startsWith(query) ? 0 : 1;
+        const rightPrefix = String(right.name || "").toLowerCase().startsWith(query) ? 0 : 1;
+        return leftPrefix - rightPrefix || String(left.name || "").localeCompare(String(right.name || ""));
+      })
+      .slice(0, 40);
+    if (menu.hidden || requestVersion !== queueSkillRequestVersion || queueSkillMentionRange !== range) return;
+    if (!skills.length) {
+      loading.textContent = query ? `没有匹配“${query}”的 Skill` : "这个项目暂时没有可用 Skill";
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const skill of skills) fragment.appendChild(queueSkillOption(skill, range));
+    results.replaceChildren(fragment);
+  } catch (cause) {
+    if (menu.hidden || requestVersion !== queueSkillRequestVersion || queueSkillMentionRange !== range) return;
+    loading.textContent = cause instanceof Error ? cause.message : String(cause);
+  }
+}
+
+function queueFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("表格文件读取失败，请重新选择"));
+    reader.onload = () => {
+      const encoded = String(reader.result || "");
+      const comma = encoded.indexOf(",");
+      if (comma < 0) reject(new Error("表格文件读取失败，请重新选择"));
+      else resolve(encoded.slice(comma + 1));
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function resetQueueCreateForm() {
+  $("queueSpreadsheet").value = "";
+  $("queueSpreadsheetHint").textContent = QUEUE_FILE_HINT;
+  $("queuePrompt").value = "";
+  $("queueConcurrency").value = "2";
+  $("queueConcurrencyValue").textContent = "2";
+  closeQueueSkillMenu();
 }
 
 async function createQueueFromForm() {
   const error = $("queueCreateError"); error.textContent = "";
   const submit = $("queueCreateSubmit"); submit.disabled = true;
+  const originalSubmitText = submit.textContent;
+  submit.textContent = "正在创建…";
+  const path = current;
   try {
-    const title = $("queueTitle").value.trim();
-    const primaryGoal = $("queueGoal").value.trim();
-    const itemPromptTemplate = $("queuePrompt").value.trim();
-    if (!primaryGoal) throw new Error("请写清这一批的最终目标");
-    if (!itemPromptTemplate) throw new Error("请写清每条记录怎么处理");
-    const items = parseQueueItems($("queueItems").value);
-    const contract = {
-      primaryGoal,
-      requirements: ["每次只处理当前一条记录", "不得把其它条目的结论混入当前结果", "结论必须可验证；不能完成时明确报告阻塞原因"],
-      skills: [],
-      inputSchema: { type: "object" },
-      outputSchema: { type: "object" },
-      itemPromptTemplate,
-      deterministicChecks: [{ id: "no-unresolved", type: "require-no-unresolved" }],
-      semanticReviewPolicy: $("queueReview").value,
-      maxSemanticRedos: Math.max(0, Math.floor(Number($("queueSemanticRedos").value || 0))),
-      maxTransientRetries: Math.max(0, Math.floor(Number($("queueTransientRetries").value || 0))),
-      itemTimeoutMs: Math.max(0, Math.floor(Number($("queueItemTimeoutMinutes").value || 0) * 60_000)),
-    };
-    const r = await fetch("/queues", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
-      cwd: current, title: title || primaryGoal.slice(0, 40), contract, items,
-      parallelEnabled: $("queueParallel").checked, concurrency: Number($("queueConcurrency").value),
+    const file = $("queueSpreadsheet").files?.[0];
+    if (!file) throw new Error("请先选择 Excel 或 CSV 文件");
+    if (!/\.(xlsx|csv)$/i.test(file.name)) throw new Error("只支持 .xlsx 或 .csv 文件");
+    if (file.size > 20 * 1024 * 1024) throw new Error("表格文件超过 20 MB；请拆分后导入");
+    const prompt = $("queuePrompt").value.trim();
+    if (!prompt) throw new Error("请写处理 Prompt");
+    if (prompt.split(TABLE_QUEUE_PLACEHOLDER).length - 1 !== 1) throw new Error("请在 Prompt 中插入一次“当前行”");
+    const dispatchConcurrency = Number($("queueConcurrency").value);
+    const fileBase64 = await queueFileAsBase64(file);
+    const r = await fetch("/queues/import", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+      cwd: path, fileName: file.name, fileBase64, prompt, dispatchConcurrency, startImmediately: true,
     }) });
     const result = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(result.error || `创建失败 ${r.status}`);
-    $("queueCreate").hidden = true;
-    $("queueTitle").value = ""; $("queueGoal").value = ""; $("queuePrompt").value = ""; $("queueItems").value = "";
-    await loadQueues(current);
-  } catch (cause) { error.textContent = cause instanceof Error ? cause.message : String(cause); }
-  finally { submit.disabled = false; }
+    if (path === current) {
+      $("queueCreate").hidden = true;
+      resetQueueCreateForm();
+    }
+    await loadQueues(path);
+    if (path === current && result.startError) showQueueError(`队列已创建，但自动开始失败：${result.startError}`);
+  } catch (cause) {
+    if (path === current) error.textContent = cause instanceof Error ? cause.message : String(cause);
+  }
+  finally { submit.disabled = false; submit.textContent = originalSubmitText; }
 }
 
 function openHistoryItem(path, it) {
@@ -920,6 +1979,9 @@ function openHistoryItem(path, it) {
   startLive(it.session); // 无运行任务时直接进入，不再经过详情中间页
 }
 function showWelcome() {
+  activeQueueContext = null;
+  mainThreadQueueOrigin = null;
+  $("queueContextView").hidden = true;
   current = null;
   $("home").hidden = false;
   $("welcome").hidden = false;
@@ -928,6 +1990,7 @@ function showWelcome() {
   $("queue").hidden = true;
   $("statusBar").hidden = true;
   $("rechoose").hidden = true;
+  updateQueueReturnEntry();
   $("cwd").textContent = "";
   $("life").classList.remove("on");
   $("life").textContent = "选个项目开始";
@@ -941,7 +2004,12 @@ async function addProjectPath(path) {
     projects = mergeProjectSnapshots(body.projects || []);
     $("addRow").hidden = true;
     renderSidebar();
-    selectProject(path);
+    // 后端以 realpath 作为项目身份；软链接或 /path/. 添加成功后也必须选择
+    // 响应中的 canonical 路径，否则侧栏虽有项目，主页却找不到它的状态对象。
+    const selectedPath = typeof body.path === "string" && projects.some((project) => project.path === body.path)
+      ? body.path
+      : path;
+    selectProject(selectedPath);
   } catch {}
 }
 async function removeProject(path) {
@@ -967,8 +2035,7 @@ async function onAddProj() {
 // ============ 开跑 / 收工 ============
 function enterRun(lifeText) {
   // 切换到新会话时，旧会话留下的最后一条输出不能让新会话误显示为运行中。
-  clearGateActivity();
-  latestGateState = null;
+  resetSupervisorSnapshotView();
   $("home").hidden = true;
   $("runView").hidden = false;
   $("statusBar").hidden = false;
@@ -979,9 +2046,43 @@ function enterRun(lifeText) {
   supFeed.innerHTML = "";
   supMsg = null;
 }
+async function activeSessionRun(path, sessionId) {
+  try {
+    const r = await fetch(`/sessions/active-run?cwd=${encodeURIComponent(path)}&session=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+    if (r.status === 404) return { status: "inactive", runToken: "" };
+    if (!r.ok) return { status: "unknown", runToken: "" };
+    const body = await r.json();
+    const runToken = String(body.runToken || "");
+    return /^[\w.-]{1,100}$/.test(runToken)
+      ? {
+          status: "active",
+          runToken,
+          supervisorStatus: body.supervisorStatus || null,
+          supervisorState: body.supervisorState || null,
+          supervisorSnapshotVersion: body.supervisorSnapshotVersion,
+        }
+      : { status: "unknown", runToken: "", supervisorStatus: null, supervisorState: null };
+  } catch {
+    return { status: "unknown", runToken: "", supervisorStatus: null };
+  }
+}
+async function discoverActiveSessionRun(path, sessionId) {
+  let result = { status: "unknown", runToken: "" };
+  for (const delayMs of [0, 150, 400, 800, 1600]) {
+    if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
+    result = await activeSessionRun(path, sessionId);
+    if (result.status !== "unknown") return result;
+  }
+  return result;
+}
+function freshRunToken() {
+  return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+}
 function startLive(resumeSession, { forceNew = false } = {}) {
   if (!current) return;
   const sessId = typeof resumeSession === "string" ? resumeSession : ""; // 按钮 onclick 会传 MouseEvent，归一化
+  resetExecutorTranscript();
+  if (!embeddedThread && sessId !== mainThreadSession) mainThreadQueueOrigin = null;
   // 防住快速切换历史/重复点击造成的双连接。旧 onclose 先解绑，服务端仍会收到
   // close 并按旧 generation 清理，但浏览器不会再为它安排重连。
   if (ws) { try { ws.onclose = null; ws.close(); } catch {} ws = null; }
@@ -991,18 +2092,42 @@ function startLive(resumeSession, { forceNew = false } = {}) {
   reconnectStableTimer = null;
   activeSessionId = sessId;
   mode = "live";
-  activeRunToken = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+  const provisionalRunToken = freshRunToken();
+  activeRunToken = provisionalRunToken;
+  if (embeddedThread) parent.postMessage({ type: "thread-runtime", runToken: provisionalRunToken }, location.origin);
   enterRun(sessId ? "接着上次聊" : "把关中");
-  supFeed.innerHTML = '<div class="empty">你一开始干活，我就在旁边帮你把关。<br>只提建议，不替你动手。</div>';
+  supFeed.innerHTML = '<div class="empty">代理负责判断、下令和验收，<br>执行端负责把命令做完。</div>';
   $("execLabel").textContent = "AI 在干活 · 你随时能插手";
   makeTerminal(!!sessId);
-  const runToken = activeRunToken;
+  if (sessId) void restoreExecutorTranscript(current, sessId);
   const runCwd = current;
   void (async () => {
+    let runToken = provisionalRunToken;
+    let attachExisting = false;
+    if (sessId) {
+      const owner = await discoverActiveSessionRun(runCwd, sessId);
+      if (mode !== "live" || activeRunToken !== provisionalRunToken || current !== runCwd) return;
+      if (owner.status === "unknown") {
+        // 活动状态查询失败只意味着不能安全重启 PTY，不代表磁盘历史不可读。
+        // 先恢复已有记录，避免一次瞬时断线把已完成会话显示成空页面。
+        await restoreSupervisorHistory(sessId, runToken, runCwd);
+        try { term && term.write("\r\n\x1b[31m[暂时无法确认后台会话是否仍在运行。为避免中断任务，本次没有重启；请稍后重新打开会话。]\x1b[0m\r\n"); } catch {}
+        $("life").textContent = "暂时没接上 · 后台任务未被重启";
+        return;
+      }
+      if (owner.status === "active") {
+        runToken = owner.runToken;
+        activeRunToken = owner.runToken;
+        setSupervisorStatus(owner.supervisorStatus, owner.supervisorSnapshotVersion);
+        if (owner.supervisorState) renderState(owner.supervisorState, owner.supervisorSnapshotVersion);
+        if (embeddedThread) parent.postMessage({ type: "thread-runtime", runToken: owner.runToken }, location.origin);
+        attachExisting = true;
+      }
+    }
     if (sessId) await restoreSupervisorHistory(sessId, runToken, runCwd);
     if (mode !== "live" || activeRunToken !== runToken) return;
     if (sessId) $("life").textContent = "接着上次聊";
-    connectPty(sessId, runToken, forceNew);
+    connectPty(sessId, runToken, forceNew, attachExisting);
     startThinkingTrace();
   })();
   // onData 只绑一次；断线期间的键入不再被静默吞掉——存起来，等重连成功再补发（否则表现为"能聚焦却打不了字"）
@@ -1027,11 +2152,19 @@ async function resolveActiveRunSession(runToken, socket) {
     try {
       const r = await fetch(`/run/info?run=${encodeURIComponent(runToken)}`, { cache: "no-store" });
       if (r.ok) {
-        const sessionId = (await r.json()).sessionId || "";
+        const body = await r.json();
+        const sessionId = body.sessionId || "";
         if (!sessionId || mode !== "live" || runToken !== activeRunToken || ws !== socket) return false;
+        setSupervisorStatus(body.supervisorStatus, body.supervisorSnapshotVersion);
+        if (body.supervisorState) renderState(body.supervisorState, body.supervisorSnapshotVersion);
         activeSessionId = sessionId;
-        if (embeddedThread) parent.postMessage({ type: "thread-session", session: activeSessionId }, location.origin);
-        else { mainThreadSession = activeSessionId; renderSidebar(); }
+        if (embeddedThread) parent.postMessage({ type: "thread-session", session: activeSessionId, runToken }, location.origin);
+        else {
+          mainThreadSession = activeSessionId;
+          renderSidebar();
+          updateQueueReturnEntry();
+          void discoverQueueOrigin("main", current, activeSessionId);
+        }
         return true;
       }
     } catch {}
@@ -1075,10 +2208,11 @@ function handleTerminalInputControl(data) {
   if (typeof data !== "string" || !data.startsWith("{")) return false;
   try {
     const message = JSON.parse(data);
-    if (message.protocol !== TERMINAL_INPUT_PROTOCOL || typeof message.clientInputId !== "string") return false;
+    if (message.protocol !== TERMINAL_INPUT_PROTOCOL) return false;
+    if (typeof message.clientInputId !== "string") return false;
     if (message.type === "input-ack") {
       pendingInputFrames.delete(message.clientInputId);
-      return true;
+      return "handled";
     }
     if (message.type === "input-nack") {
       const frame = pendingInputFrames.get(message.clientInputId);
@@ -1086,23 +2220,40 @@ function handleTerminalInputControl(data) {
         frame.nackShown = true;
         try { term && term.write("\r\n\x1b[31m[这段输入尚未被安全接收，已保留并会在重连后继续发送。]\x1b[0m\r\n"); } catch {}
       }
-      return true;
+      return "handled";
     }
   } catch {}
   return false;
 }
-function connectPty(sessId, runToken, forceNew = false) {
+function handleTerminalReplayControl(data) {
+  try {
+    const message = JSON.parse(data);
+    if (message.protocol !== TERMINAL_INPUT_PROTOCOL) return false;
+    return message.type === "replay-start" || message.type === "replay-end" ? message.type : false;
+  } catch {
+    return false;
+  }
+}
+function connectPty(sessId, runToken, forceNew = false, attachExisting = false) {
   const dec = new TextDecoder();
-  const socket = new WebSocket(`ws://${location.host}/pty?cwd=${encodeURIComponent(current)}&run=${encodeURIComponent(runToken)}${sessId ? `&session=${encodeURIComponent(sessId)}` : ""}${forceNew && !sessId ? "&new=1" : ""}`);
+  const attachQuery = attachExisting ? "&attach=1" : "";
+  const socket = new WebSocket(`ws://${location.host}/pty?cwd=${encodeURIComponent(current)}&run=${encodeURIComponent(runToken)}${sessId ? `&session=${encodeURIComponent(sessId)}` : ""}${forceNew && !sessId ? "&new=1" : ""}${attachQuery}`);
   let socketStableTimer = null;
+  let replayingTerminal = false;
   ws = socket;
   socket.binaryType = "arraybuffer";
   socket.onmessage = (e) => {
     if (ws !== socket || runToken !== activeRunToken) return;
-    if (handleTerminalInputControl(e.data)) return;
-    const output = typeof e.data === "string" ? e.data : dec.decode(e.data);
+    const binaryData = e.data instanceof ArrayBuffer ? dec.decode(e.data) : "";
+    const control = binaryData ? handleTerminalReplayControl(binaryData) : handleTerminalInputControl(e.data);
+    if (control) {
+      if (control === "replay-start") replayingTerminal = true;
+      else if (control === "replay-end") replayingTerminal = false;
+      return;
+    }
+    const output = typeof e.data === "string" ? e.data : binaryData;
     term && term.write(output);
-    if (hasVisibleTerminalOutput(output)) noteGateActivity("executing");
+    if (!replayingTerminal && hasVisibleTerminalOutput(output)) noteGateActivity("executing");
     noteTermActivity();
   };
   socket.onopen = async () => {
@@ -1133,6 +2284,42 @@ function connectPty(sessId, runToken, forceNew = false) {
     clearTimeout(socketStableTimer);
     if (reconnectStableTimer === socketStableTimer) reconnectStableTimer = null;
     if (mode !== "live") return; // 用户主动结束，正常
+    if (event.code === 4410) {
+      const resumeId = activeSessionId || sessId;
+      const attachCwd = current;
+      try { term && term.write("\r\n\x1b[33m[后台连接刚刚结束，正在确认后安全续接…]\x1b[0m\r\n"); } catch {}
+      setTimeout(async () => {
+        if (mode !== "live" || activeRunToken !== runToken || current !== attachCwd || !resumeId) return;
+        const owner = await discoverActiveSessionRun(attachCwd, resumeId);
+        if (mode !== "live" || activeRunToken !== runToken || current !== attachCwd) return;
+        if (owner.status === "unknown") {
+          try { term && term.write("\r\n\x1b[31m[仍无法确认后台任务状态；已停止接管，没有重启执行进程。请稍后重新打开会话。]\x1b[0m\r\n"); } catch {}
+          $("life").textContent = "接管已停住 · 后台任务未被重启";
+          return;
+        }
+        const nextRunToken = owner.status === "active" ? owner.runToken : freshRunToken();
+        // 4410 代表 runtime identity/connection generation 已切换；snapshotVersion 只在单个
+        // runtime 内单调，必须先清旧基线，否则新 runtime 从 0 开始的状态会被永久拒绝。
+        resetSupervisorSnapshotView();
+        activeRunToken = nextRunToken;
+        if (owner.status === "active") {
+          setSupervisorStatus(owner.supervisorStatus, owner.supervisorSnapshotVersion);
+          if (owner.supervisorState) renderState(owner.supervisorState, owner.supervisorSnapshotVersion);
+        }
+        if (embeddedThread) parent.postMessage({ type: "thread-runtime", runToken: nextRunToken }, location.origin);
+        // 连接代际切换会清掉旧 runtime 的状态版本基线；同一个 session 的磁盘历史
+        // 必须在重新附着前再对账一次，否则详情页可能只剩一块空终端和空监督栏。
+        await restoreSupervisorHistory(resumeId, nextRunToken, attachCwd);
+        if (mode !== "live" || activeRunToken !== nextRunToken || current !== attachCwd || activeSessionId !== resumeId) return;
+        if (executorTranscriptState?.cwd === attachCwd
+          && executorTranscriptState?.sessionId === resumeId
+          && !executorTranscriptUserClosed) {
+          setExecutorTranscriptOpen(true);
+        }
+        connectPty(resumeId, nextRunToken, false, owner.status === "active");
+      }, 200);
+      return;
+    }
     if (event.code === 4408) {
       try { term && term.write(`\r\n\x1b[31m[执行进程已用尽 ${MAX_PTY_RECONNECTS} 次恢复，已停止自动重连。可从历史中手动续接。]\x1b[0m\r\n`); } catch {}
       return;
@@ -1151,7 +2338,7 @@ function connectPty(sessId, runToken, forceNew = false) {
       const delayMs = Math.min(8_000, 600 * 2 ** (attempt - 1));
       const resumeId = activeSessionId || sessId;
       try { term && term.write(`\r\n\x1b[33m[连接断开，${Math.ceil(delayMs / 1000)} 秒后重连（${attempt}/${MAX_PTY_RECONNECTS}）…]\x1b[0m\r\n`); } catch {}
-      setTimeout(() => mode === "live" && runToken === activeRunToken && connectPty(resumeId, runToken, forceNew && !resumeId), delayMs);
+      setTimeout(() => mode === "live" && runToken === activeRunToken && connectPty(resumeId, runToken, forceNew && !resumeId, attachExisting), delayMs);
     } else {
       try { term && term.write(`\r\n\x1b[31m[连续 ${MAX_PTY_RECONNECTS} 次都没接上，已停止自动重连。点顶部\"结束，回项目\"后可从历史续接。]\x1b[0m\r\n`); } catch {}
     }
@@ -1159,6 +2346,7 @@ function connectPty(sessId, runToken, forceNew = false) {
 }
 async function startLoop() {
   if (!current) return;
+  resetExecutorTranscript();
   mode = "loop";
   enterRun("干活中");
   supFeed.innerHTML = '<div class="empty">AI 会自己找活、做、检查、记录。<br>你在这儿看着、拍板就行。</div>';
@@ -1170,6 +2358,7 @@ async function startLoop() {
 }
 // 拆掉正在跑的（终端/循环/ws），不做导航。
 function stopRun() {
+  resetExecutorTranscript();
   if (mode === "loop") fetch("/loop/stop", { method: "POST" }).catch(() => {});
   // 先解绑 onclose 再关，否则会被误当成"意外断开"触发自动重连
   if (ws) { try { ws.onclose = null; ws.close(); } catch {} }
@@ -1179,7 +2368,11 @@ function stopRun() {
   ws = null; mode = null;
   activeRunToken = "";
   activeSessionId = "";
-  if (!embeddedThread) mainThreadSession = "";
+  if (!embeddedThread) {
+    mainThreadSession = "";
+    mainThreadQueueOrigin = null;
+    updateQueueReturnEntry();
+  }
   clearInterval(thinkingTimer); thinkingTimer = null; thinkingSeen = "";
   thinkingEpoch++; snapshotSince = 0;
   $("contextUsage").textContent = "";
@@ -1189,8 +2382,18 @@ function stopRun() {
   $("term").hidden = true; $("term").innerHTML = "";
 }
 // 顶栏"结束，回项目"：收掉当前运行，回项目主页看历史，并刷新侧栏（这单可能刚记进历史）。
-function endRun() {
+async function endRun() {
   const c = current;
+  const session = activeSessionId;
+  const runToken = activeRunToken;
+  if (mode === "live") {
+    const stopped = await stopSessionRuntime(c, session, runToken);
+    if (mode !== "live" || current !== c || activeRunToken !== runToken) return;
+    if (!stopped) {
+      showRuntimeStopFailure();
+      return;
+    }
+  }
   stopRun();
   if (c) showHome(c); else showWelcome();
   loadProjects();
@@ -1255,21 +2458,79 @@ $("btnLive").onclick = startLive;
 $("newQueueBtn").onclick = () => {
   $("queueCreate").hidden = !$("queueCreate").hidden;
   $("queueCreateError").textContent = "";
-  if (!$("queueCreate").hidden) $("queueTitle").focus();
+  closeQueueSkillMenu();
+  if (!$("queueCreate").hidden) {
+    $("queuePrompt").focus();
+    void loadQueueSkillCatalog().catch(() => {});
+  }
 };
-$("queueCreateCancel").onclick = () => { $("queueCreate").hidden = true; $("queueCreateError").textContent = ""; };
+$("queueSpreadsheet").onchange = () => {
+  const file = $("queueSpreadsheet").files?.[0];
+  $("queueSpreadsheetHint").textContent = file ? `${file.name} · 将逐行创建会话` : QUEUE_FILE_HINT;
+};
+$("queueConcurrency").oninput = () => { $("queueConcurrencyValue").textContent = $("queueConcurrency").value; };
+$("insertTableQueue").onclick = insertTableQueuePlaceholder;
+$("queueMentionSkill").onclick = () => void showQueueSkillMenu(null, { toggle: true });
+$("queueSkillSearch").oninput = () => void showQueueSkillMenu(queueSkillMentionRange, { searchQuery: $("queueSkillSearch").value });
+$("queueSkillSearch").onkeydown = (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeQueueSkillMenu();
+    $("queueMentionSkill").focus();
+  } else if (event.key === "ArrowDown" || event.key === "Enter") {
+    const first = $("queueSkillResults").querySelector(".queue-skill-option");
+    if (first) {
+      event.preventDefault();
+      event.key === "Enter" ? first.click() : first.focus();
+    }
+  }
+};
+$("queuePrompt").oninput = () => {
+  const range = queueSkillQueryAtCursor();
+  if (range) void showQueueSkillMenu(range, { searchQuery: range.query });
+  else closeQueueSkillMenu();
+};
+$("queuePrompt").onkeydown = (event) => {
+  if (event.key === "Escape" && !$("queueSkillMenu").hidden) {
+    event.preventDefault();
+    closeQueueSkillMenu();
+  }
+};
+document.addEventListener("mousedown", (event) => {
+  if (!$("queueSkillMenu").hidden && !$("queueSkillMenu").contains(event.target) && event.target !== $("queueMentionSkill") && event.target !== $("queuePrompt")) {
+    closeQueueSkillMenu();
+  }
+});
+$("queueCreateCancel").onclick = () => {
+  $("queueCreate").hidden = true;
+  $("queueCreateError").textContent = "";
+  closeQueueSkillMenu();
+};
 $("queueCreateSubmit").onclick = () => void createQueueFromForm();
-$("queueParallel").onchange = () => { $("queueConcurrency").disabled = !$("queueParallel").checked; };
-$("queueConcurrency").disabled = true;
+$("queueReturn").onclick = () => {
+  const origin = queueOriginForView();
+  if (origin) openQueueContextView(origin);
+};
+$("queueContextBack").onclick = closeQueueContextView;
 $("rechoose").onclick = () => activeThreadView === "main" ? endRun() : closeThreadView(activeThreadView);
 
 (async function init() {
   if (embeddedThread) document.body.classList.add("embedded");
   else activateThreadView("main");
   if (window.gmapi) document.body.classList.add("electron");
-  await loadProjects();
   const launch = launchParams;
   const launchCwd = launch.get("cwd"), launchSession = launch.get("session"), freshSession = launch.get("new") === "1";
+  // 历史 iframe 的 cwd/session 已由父页面明确给出。项目列表只是侧栏元数据，
+  // 不能让它的一次瞬时失败阻断真实会话恢复；服务端仍会独立校验 cwd。
+  if (embeddedThread && launchCwd) {
+    current = launchCwd;
+    localStorage.setItem("gm.proj", launchCwd);
+    renderSidebar();
+    startLive(launchSession || undefined, { forceNew: freshSession });
+    void loadProjects();
+    return;
+  }
+  await loadProjects();
   if (launchCwd && launchSession && projects.some((p) => p.path === launchCwd)) {
     if (!embeddedThread) history.replaceState(null, "", "/");
     current = launchCwd;

@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgentQueue, queueContractFromTask } from "../src/queue-builder.ts";
-import { MAX_AGENT_RETRIES } from "../src/retry-policy.ts";
+import { createAgentQueue, queueMessagesFromTask } from "../src/queue-builder.ts";
 
 const task = {
+  schemaVersion: 2,
+  taskId: "task-a",
+  version: 3,
   primaryGoal: "逐条核对接口里的全部产品记录",
   latestRequest: "写回后必须重新读取验证",
   requirements: ["不得猜测", "写回后必须重新读取验证"],
@@ -14,32 +16,64 @@ const task = {
 };
 const spec = {
   title: "产品核对队列",
-  itemPromptTemplate: "只核对 {{source_key}} 当前记录并给出逐字段证据，完成后按结构返回。",
+  itemPromptTemplate: "只核对 {{source_key}} 当前记录并给出逐字段证据，输入是 {{item}}。",
   items: [
     { sourceKey: "robot-a", payload: { id: "robot-a", fields: { name: "A" } } },
     { sourceKey: "robot-b", payload: { id: "robot-b", fields: { name: "B" } } },
   ],
   parallelEnabled: true,
   concurrency: 4,
-  requireEvidence: true,
-  requireReadAfterWrite: true,
 };
 
-const contract = queueContractFromTask(task, spec);
-assert.equal(contract.primaryGoal, task.primaryGoal);
-assert.deepEqual(contract.skills.map((skill) => skill.name), ["workflow-skill"]);
-assert.deepEqual(contract.deterministicChecks.map((check) => check.type), ["require-no-unresolved", "require-evidence", "require-read-after-write"]);
-assert.equal(contract.maxTransientRetries, MAX_AGENT_RETRIES, "未指定时应统一默认重试 20 次");
-assert.equal(queueContractFromTask(task, { ...spec, maxTransientRetries: 99 }).maxTransientRetries, MAX_AGENT_RETRIES, "队列瞬时重试不得超过 20 次");
-assert.equal(queueContractFromTask(task, { ...spec, maxTransientRetries: 0 }).maxTransientRetries, 0, "显式关闭自动重试必须保留");
+const messages = queueMessagesFromTask(task, spec);
+assert.equal(messages.length, 2);
+assert.match(messages[0].message, /主目标：逐条核对接口里的全部产品记录/);
+assert.match(messages[0].message, /写回后必须重新读取验证/);
+assert.match(messages[0].message, /<skill name="workflow-skill">/);
+assert.match(messages[0].message, /只核对 robot-a/);
+assert.match(messages[0].message, /"id": "robot-a"/);
+assert.doesNotMatch(messages[0].message, /robot-b/);
+assert.equal("contract" in messages[0], false, "队列输入必须已经是普通会话消息，而不是执行合同");
 
-const cwd = mkdtempSync(join(tmpdir(), "gm-queue-builder-"));
-const store = createAgentQueue(cwd, task, spec);
-const snapshot = store.getSnapshot();
-assert.equal(snapshot.items.length, 2);
-assert.equal(snapshot.configuredConcurrency, 4);
-assert.equal(store.getContract().skills[0].instructions, "按证据逐字段核对");
-assert.equal(JSON.parse(readFileSync(join(store.dir, snapshot.items[0].inputRef), "utf8")).id, "robot-a");
-assert.throws(() => queueContractFromTask(task, { ...spec, items: [...spec.items, spec.items[0]] }), /sourceKey 重复/);
-rmSync(cwd, { recursive: true, force: true });
-console.log("✅ 队列构建：主目标、用户约束、skill、输入隔离和验证规则均已冻结");
+const cwd = mkdtempSync(join(tmpdir(), "gm-queue-builder-v2-"));
+try {
+  const store = createAgentQueue(cwd, task, spec);
+  const snapshot = store.getSnapshot();
+  assert.equal(snapshot.items.length, 2);
+  assert.equal(snapshot.dispatchConcurrency, 4);
+  assert.equal(store.readItemMessage(snapshot.items[0].id), messages[0].message);
+
+  const defaultParallel = createAgentQueue(cwd, task, {
+    ...spec,
+    title: "默认并发队列",
+    parallelEnabled: undefined,
+    concurrency: undefined,
+  });
+  assert.equal(defaultParallel.getSnapshot().dispatchConcurrency, 2,
+    "Agent 队列未提供 parallelEnabled 时必须默认并发 2 个会话");
+
+  const explicitSerial = createAgentQueue(cwd, task, {
+    ...spec,
+    title: "显式串行队列",
+    parallelEnabled: false,
+    concurrency: 4,
+  });
+  assert.equal(explicitSerial.getSnapshot().dispatchConcurrency, 1,
+    "只有显式 parallelEnabled=false 时才应串行创建会话");
+
+  assert.throws(() => queueMessagesFromTask(task, { ...spec, items: [...spec.items, spec.items[0]] }), /sourceKey 重复/);
+  assert.throws(() => queueMessagesFromTask(task, {
+    ...spec,
+    items: [{ sourceKey: "oversized", payload: { value: "x".repeat(65_536) } }],
+  }), /不能超过 65536 字节/);
+} finally {
+  rmSync(cwd, { recursive: true, force: true });
+}
+
+const thinkingChainSource = readFileSync(join(import.meta.dirname, "..", "src", "thinking-chain-extension.ts"), "utf8");
+assert.match(thinkingChainSource, /parallelEnabled: p\.parallel_enabled \?\? true/,
+  "create_work_queue 工具的 parallel_enabled 缺省值必须是 true");
+assert.match(thinkingChainSource, /parallel_enabled:[^\n]*默认开启且并发数为 2/,
+  "create_work_queue 工具参数说明必须告知默认并发 2 个会话");
+
+console.log("✅ 队列构建 v2：任务/Skill 冻结、默认并发 2 与显式串行语义通过");

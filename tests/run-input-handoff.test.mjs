@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { PendingRunInputHandoff } from "../src/run-input-handoff.ts";
 
 let now = 1_000;
-const handoff = new PendingRunInputHandoff({ ttlMs: 100, now: () => now });
+const handoff = new PendingRunInputHandoff({ ttlMs: 100, dedupeTtlMs: 1_000, now: () => now });
 const first = Symbol("first");
 const second = Symbol("second");
 const third = Symbol("third");
@@ -21,10 +21,17 @@ assert.equal(handoff.claim("run-a", "/work", Symbol("fourth")), "");
 
 handoff.append("run-expired", "/work", first, "过期输入");
 now += 101;
-assert.equal(handoff.claim("run-expired", "/work", second), "", "超出恢复窗口的输入不能污染新任务");
+assert.equal(handoff.claim("run-expired", "/work", second), "过期输入", "活连接的未交付输入不能被 TTL 静默删除");
+handoff.release("run-expired", second);
+now += 101;
+assert.equal(handoff.claim("run-expired", "/work", third), "", "连接断开且超出恢复窗口后才能清理交接输入");
 
 handoff.append("run-cwd", "/work-a", first, "项目 A");
 assert.equal(handoff.claim("run-cwd", "/work-b", second), "", "runToken 复用时不得跨项目转移输入");
+assert.equal(handoff.hasCwdConflict("run-cwd", "/work-b"), true, "跨项目复用必须可在创建 PTY 前被拒绝");
+handoff.append("run-cwd", "/work-b", second, "项目 B");
+assert.deepEqual(handoff.acceptInput("run-cwd", "/work-b", second, "cross-cwd", "项目 B"), { status: "rejected", reason: "owner" });
+assert.equal(handoff.claim("run-cwd", "/work-a", third), "项目 A", "冲突请求不能删除或覆盖原项目待交接输入");
 
 const longInput = "x".repeat(70_000);
 handoff.append("run-long", "/work", first, longInput);
@@ -70,5 +77,27 @@ assert.deepEqual(
 const bounded = new PendingRunInputHandoff({ maxPendingInputBytes: 4 });
 assert.deepEqual(bounded.acceptInput("run-cap", "/work", first, "cap-1", "1234"), { status: "accepted" });
 assert.deepEqual(bounded.acceptInput("run-cap", "/work", first, "cap-2", "5"), { status: "rejected", reason: "capacity" });
+
+// A 断线后用户从历史用新 token B 打开同一 session：未 ACK 帧和已交付墓碑
+// 都必须随 session 转移，不能遗留在 A 的 runToken 槽。
+const sessionA = Symbol("session-a");
+const sessionB = Symbol("session-b");
+const sessionC = Symbol("session-c");
+handoff.claim("run-session-a", "/work", sessionA);
+assert.deepEqual(handoff.bindSession("run-session-a", "/work", sessionA, "session-shared"), { status: "bound", text: "" });
+assert.deepEqual(handoff.acceptInput("run-session-a", "/work", sessionA, "shared-1", "不能丢\r"), { status: "accepted" });
+handoff.release("run-session-a", sessionA);
+handoff.claim("run-session-b", "/work", sessionB);
+assert.deepEqual(handoff.bindSession("run-session-b", "/work", sessionB, "session-shared"), { status: "bound", text: "" });
+assert.deepEqual(handoff.pendingInputs("run-session-b", sessionB), [{ clientInputId: "shared-1", text: "不能丢\r" }]);
+assert.deepEqual(handoff.pendingInputs("run-session-a", sessionA), [], "旧 token 在 session 转交后不能继续拥有帧");
+handoff.markDelivered("run-session-b", sessionB, "shared-1");
+handoff.release("run-session-b", sessionB);
+
+now += 101; // 已超过普通断线 TTL，但仍在较长的 delivered 去重窗口内。
+handoff.claim("run-session-c", "/work", sessionC);
+assert.deepEqual(handoff.bindSession("run-session-c", "/work", sessionC, "session-shared"), { status: "bound", text: "" });
+assert.deepEqual(handoff.acceptInput("run-session-c", "/work", sessionC, "shared-1", "不能丢\r"), { status: "duplicate" });
+assert.equal(handoff.pendingInputs("run-session-c", sessionC).length, 0, "ACK 丢失后的长退避重连不能再次写入 PTY");
 
 console.log("✅ 冷启动输入交接：ACK 去重、连续断线、owner CAS、部分消费、TTL 与项目隔离通过");

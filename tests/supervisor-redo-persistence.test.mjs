@@ -30,6 +30,29 @@ function preparedSupervisor(maxRedos) {
   rmSync(work, { recursive: true, force: true });
 }
 
+// 首条输入会同时落在 primaryGoal 与 requirements[0]；重做指令只能保留一份
+// 完整主目标，同时仍完整携带后续新增要求和本轮增量命令。
+{
+  const work = mkdtempSync(join(tmpdir(), "gm-supervisor-redo-dedupe-"));
+  const supervisor = new Supervisor({ workdir: work, testCmd: "" });
+  const goal = "只处理 AEON，并完成字段核验、数据库写入和写后回读";
+  const followup = "还要保证中文、英文和日文分别填写";
+  const increment = "现在只补齐尚未验收的字段证据，不要重复已经完成的查询";
+  supervisor.onUserTask(goal, { deferCritique: true });
+  supervisor.onUserTask(followup, { deferCritique: true });
+  supervisor.noteExecutorTurnSettled();
+  supervisor.agent = {
+    prompt: async () => { supervisor.directives.push(increment); },
+  };
+  await supervisor.review("执行端完成了第一阶段");
+  const text = supervisor.pendingDirectiveCommand().text;
+  assert.equal(text.split(goal).length - 1, 1, "完整主目标在重做指令中只能出现一次");
+  assert.equal(text.split(followup).length - 1, 1, "真正新增的用户要求必须保留一次");
+  assert.equal(text.split(increment).length - 1, 1, "本轮增量命令必须保留一次");
+  assert.doesNotMatch(text, /^目标：/m, "锚点已有主目标时不应再额外拼一份目标");
+  rmSync(work, { recursive: true, force: true });
+}
+
 // 用户明确设置预算时仍可暂停，并说明这是用户配置，不冒充任务本身的阻塞。
 {
   const { work, supervisor, events } = preparedSupervisor(2);

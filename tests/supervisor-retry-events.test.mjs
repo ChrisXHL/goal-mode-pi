@@ -69,7 +69,8 @@ assert.equal(events.filter((event) => event.kind === "log" && /自动重试已�
   rmSync(lifecycleWork, { recursive: true, force: true });
 }
 
-// AgentSession 在最终 error 时会 resolve prompt；失败前产生的 partial directive/mark_complete 不得收口。
+// AgentSession 在最终 error 时会 resolve prompt；失败前产生的 partial directive/mark_complete 不得收口，
+// 但持久化任务不能因此静默，宿主必须基于稳定目标生成新的兜底指令。
 {
   const closureWork = mkdtempSync(join(tmpdir(), "gm-supervisor-retry-closure-"));
   const closure = new Supervisor({ workdir: closureWork, testCmd: "" });
@@ -91,7 +92,12 @@ assert.equal(events.filter((event) => event.kind === "log" && /自动重试已�
   assert.equal(closure.state.progress, 0);
   assert.deepEqual(closure.state.findings, findingsBefore);
   assert.deepEqual(closure.directives, []);
-  assert.equal(closureEvents.some((event) => event.kind === "drive" || event.kind === "objective"), false);
+  assert.equal(closureEvents.some((event) => event.kind === "objective"), false);
+  const firstFallback = closureEvents.find((event) => event.kind === "drive");
+  assert.ok(firstFallback, "监督网络最终失败也必须继续驱动，不能回 idle");
+  assert.match(firstFallback.text, /503 service unavailable/);
+  assert.match(firstFallback.text, /验收网络恢复实现/);
+  assert.equal(closure.pendingDirectiveCommand().status, "queued");
 
   // 即使失败请求没有碰 completed，只写了局部进度/发现，也必须完整回滚。
   closure.agent.prompt = async () => {
@@ -103,7 +109,38 @@ assert.equal(events.filter((event) => event.kind === "log" && /自动重试已�
   assert.equal(closure.state.completed, false);
   assert.equal(closure.state.progress, 0);
   assert.deepEqual(closure.state.findings, findingsBefore);
+  assert.equal(closureEvents.filter((event) => event.kind === "drive").length, 2,
+    "连续监督故障也要产生新的持久化推进命令");
   rmSync(closureWork, { recursive: true, force: true });
+}
+
+// inject_directive 是一轮监督的正式控制结果：工具成功后必须立即结束监督
+// prompt 并派发执行端，不能继续运行后续 bash/read 让历史永久停在 reviewing。
+{
+  const directiveWork = mkdtempSync(join(tmpdir(), "gm-supervisor-directive-close-"));
+  const directive = new Supervisor({ workdir: directiveWork, testCmd: "" });
+  const directiveEvents = [];
+  directive.on("ui", (event) => directiveEvents.push(event));
+  directive.primeGoal("监督后继续修正当前任务");
+  let aborts = 0;
+  let rejectPrompt;
+  directive.agent = {
+    prompt: () => new Promise((_resolve, reject) => {
+      rejectPrompt = reject;
+      directive.noteDirectiveControlResult("只修正尚未达标的字段并重新验证", false);
+    }),
+    abort: async () => {
+      aborts++;
+      rejectPrompt?.(new Error("Supervisor directive control result"));
+    },
+  };
+  await directive.performReview("执行端这一轮仍有字段错误", directive.runGeneration);
+  assert.equal(aborts, 1, "正式代理命令落盘后必须主动结束当前监督 turn");
+  assert.equal(directiveEvents.filter((event) => event.kind === "drive").length, 1,
+    "主动收口必须立即形成一条可持久化、可派发的执行端命令");
+  assert.match(directive.pendingDirectiveCommand().text, /只修正尚未达标的字段并重新验证/);
+  assert.equal(directive.currentStatus().phase, "queued", "裁决后应进入等待执行端，而不是继续 reviewing");
+  rmSync(directiveWork, { recursive: true, force: true });
 }
 
 // review() 的 Promise 必须代表“真正验收结束”，不能只代表放进内部队列。
@@ -122,23 +159,30 @@ assert.equal(events.filter((event) => event.kind === "log" && /自动重试已�
   queued.drainingPending = false;
   await queued.drainPendingWork();
   await review;
-  assert.equal(prompts, 1);
+  assert.equal(prompts, 2, "首次核对无裁决后必须追加一次协议校正 prompt");
   assert.equal(resolved, true);
   rmSync(queuedWork, { recursive: true, force: true });
 }
 
-// 新 Supervisor 必须从持久化 state 恢复未完成任务的 active 状态，重连 review 不能空跑。
+// 新 Supervisor 必须从持久化 state 恢复未完成任务和待验收结果；硬重启后不依赖服务端内存重放。
 {
   const resumeWork = mkdtempSync(join(tmpdir(), "gm-supervisor-review-resume-"));
   const scopeId = "resume-session";
   const before = new Supervisor({ workdir: resumeWork, testCmd: "", scopeId });
   before.onUserTask("重连后继续验收");
   before.noteExecutorTurnSettled();
+  before.drainingPending = true;
+  void before.review("断线前已经完成、但尚未核对的执行端产出");
+  await new Promise((resolve) => setImmediate(resolve));
   const resumed = new Supervisor({ workdir: resumeWork, testCmd: "", scopeId });
   let prompts = 0;
   resumed.agent = { prompt: async () => { prompts++; } };
-  await resumed.review("断线前已经完成的执行端产出");
-  assert.equal(prompts, 1, "重连后的 pending review 必须真正进入监督模型");
+  assert.equal(resumed.resumePendingReview(), true, "落盘 review job 必须可在新 Supervisor 恢复");
+  for (let i = 0; i < 10 && !resumed.pendingDirectiveCommand(); i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(prompts, 2, "重连后的 pending review 必须真正进入监督模型，并在无裁决时自动追问");
+  assert.ok(resumed.pendingDirectiveCommand(), "恢复验收仍未通过时必须形成持久化推进命令");
   rmSync(resumeWork, { recursive: true, force: true });
 }
 

@@ -14,14 +14,15 @@ assert.match(renderer, /message\.type === "input-ack"[\s\S]*?pendingInputFrames\
 assert.match(renderer, /socket\.onopen[\s\S]*?flushPendingTerminalInputs\(socket\)/,
   "每次重连都必须补发未确认输入");
 
-const acceptAt = server.indexOf("pendingRunInputs.acceptInput(");
-const ackAt = server.indexOf('type: "input-ack"');
-const drainAt = server.indexOf("drainReliableInputs();", ackAt);
-assert.ok(acceptAt >= 0 && ackAt > acceptAt && drainAt > ackAt,
-  "服务端必须先安全记录，再 ACK，最后才尝试交给 PTY");
-assert.match(server, /pendingRunInputs\.pendingInputs[\s\S]*?handleSocketMessage\(input\.text\)[\s\S]*?pendingRunInputs\.markDelivered/,
-  "交接槽里的输入只能在实际交给 RecoveringPty 后标记已交付");
-assert.match(server, /result\.status === "accepted" \|\| result\.status === "duplicate"/,
-  "首次输入与丢 ACK 后的重复输入都应得到 ACK");
+assert.match(server, /pendingRunInputs\.pendingInputs[\s\S]*?handleSocketMessage\(input\.text, true\)[\s\S]*?pendingRunInputs\.markDelivered[\s\S]*?sendReliableInputAck\(input\.clientInputId\)/,
+  "可靠输入必须真正写入 RecoveringPty 并标记已交付后才 ACK");
+assert.match(server, /requirePtyDelivery \? exec\.pty\.writeReliable\(s\) : exec\.pty\.write\(s\)/,
+  "可靠帧不能因只进入 RecoveringPty 内存缓冲就被 ACK");
+assert.match(server, /result\.status === "duplicate" && !stillPending\) \{[\s\S]*?sendReliableInputAck\(input\.clientInputId, socket\);[\s\S]*?return true;[\s\S]*?\}/,
+	"已交付输入丢 ACK 后重发时必须只补确认，不能再次写入 PTY");
+assert.ok(server.lastIndexOf("sendReliableInputAck(input.clientInputId)") > server.indexOf("watch.start({ fromEnd:"),
+  "SessionWatch 定位历史末尾前不能确认首条输入");
+assert.match(server, /exec\.pty\.onWritable\(drainReliableInputs\)/,
+  "RecoveringPty 缓冲排空后必须主动重试仍待 ACK 的可靠帧");
 
 console.log("✅ 终端输入 ACK：先记录后确认，断线原编号重发且服务端去重");

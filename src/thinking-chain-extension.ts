@@ -1,13 +1,12 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createLocalBashOperations, type BashOperations, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createSharedCompactionCheckpoint, markCompactionParticipant, pendingSharedCompaction } from "./context-coordination.ts";
+import { modelCompactionPolicy } from "./compaction-policy.ts";
 import { captureTaskContract, isContinuationOnly, isSupervisorDirective, loadTaskContract, normalizeUserTaskText, shouldStartNewTask, taskContractBrief, taskContractText, type TaskContract } from "./task-contract.ts";
 import { loadProgressivePlan, needsWorkBreakdown, progressivePlanBrief, saveProgressivePlan, validateWorkPlan, type WorkItem } from "./progressive-plan.ts";
 import { loadGoalLedger, needsGoalLedger, saveGoalLedger, validateGoalLedger, type GoalLedgerItem } from "./goal-ledger.ts";
-import { createAgentQueue } from "./queue-builder.ts";
-import { MAX_AGENT_RETRIES } from "./retry-policy.ts";
 import { loadState } from "./state.ts";
 import { isCurrentTaskLedger, loadTaskLedger, saveTaskLedger, validateRequirements, type AttemptOutcome, type BlockerKind, type EvidenceKind, type GapStatus } from "./task-ledger.ts";
 import { freezeProblem, isProductTask, loadProductRequirements, saveProductRequirements, validateProductRequirements, type ProductRequirement } from "./product-requirement-ledger.ts";
@@ -33,6 +32,7 @@ const CODE_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|rb|php|cs|cpp|c|h)$/i
 const BIG_WRITE = 800; // write 文档内容超过这个字数 = 复杂产出，必须先有图
 const BIG_EDIT = 600; // edit 新增文本超过这个字数 = 大改，同样拦
 const NEW_TASK_LEN = 12; // 输入超过这个长度视为新任务 → 重置（中文一句任务约 15-30 字；"砍一半"这类短反馈不会误触）
+let bashExecutionSequence = 0;
 const piHasCompactionWork = (entries: unknown[]): boolean => {
 	try {
 		return !!prepareCompaction(entries as never[], { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 });
@@ -64,7 +64,6 @@ const FOCUS_BLOCK_MSG = `先别动手——当前任务还没有“单点契约�
 全局只用来选点，不允许一上来铺成完整系统。`;
 
 export default function thinkingChainExtension(pi: ExtensionAPI): void {
-	const queueWorkerMode = process.env.GOAL_MODE_QUEUE_WORKER === "1";
 	let thought = false; // 本任务是否已通过 think_map
 	let focused = false; // 本任务是否已明确唯一执行点
 	let currentFocus: Record<string, unknown> | undefined;
@@ -74,7 +73,11 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 	let compacting = false;
 	let compactionTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastCompactionAttemptEntries = 0;
-	let cwd = process.cwd();
+	let modelBudgetPauseRequested = false;
+	// Pi 的真实 cwd 是会话独立工作区；协调账本仍必须落在原项目，
+	// 否则服务端和监督端会读不到同一份 session-scoped 状态。
+	const projectCwd = process.env.GOAL_MODE_PI_PROJECT_CWD?.trim() || "";
+	let cwd = projectCwd || process.cwd();
 	let scopeId = "";
 	const ledgerIdentity = () => {
 		const contract = currentTaskContract ?? loadTaskContract(cwd, scopeId);
@@ -203,7 +206,7 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (ev: unknown, ctx) => {
 		const e = ev as { cwd?: string };
-		if (e?.cwd) cwd = e.cwd;
+		if (!projectCwd && e?.cwd) cwd = e.cwd;
 		// 与宿主 spawnPiPty 的 sessionId 对齐：这里必须取 --session-dir 的目录名，
 		// 不能取 JSONL 内部 UUID，否则服务端找不到该会话的思考快照。
 		const sessionDir = ctx?.sessionManager?.getSessionDir?.() || "";
@@ -211,11 +214,53 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 		currentTaskContract = loadTaskContract(cwd, scopeId);
 	});
 
+	// `!bash` 不会产生 user message，但它可能长时间占用真实执行资源。
+	// 用 Pi 官方的 operations 包装点写出严格配对的 start/end；end 在 finally
+	// 中落盘，因此 spawn/abort/timeout 异常也不会让宿主永久少一个并发槽。
+	pi.on("user_bash", (ev: unknown) => {
+		const e = ev as { command?: string; excludeFromContext?: boolean };
+		const command = e.command ?? "";
+		const executionId = `${process.pid}-${Date.now()}-${++bashExecutionSequence}`;
+		const localOperations = createLocalBashOperations();
+		pi.appendEntry("goal-mode-bash-start", {
+			executionId,
+			pid: process.pid,
+			command,
+			excludeFromContext: e.excludeFromContext === true,
+			at: new Date().toISOString(),
+		});
+		const operations: BashOperations = {
+			async exec(shellCommand, shellCwd, options) {
+				let outcome: "success" | "error" = "error";
+				try {
+					const result = await localOperations.exec(shellCommand, shellCwd, options);
+					outcome = "success";
+					return result;
+				} finally {
+					try {
+						pi.appendEntry("goal-mode-bash-end", {
+							executionId,
+							pid: process.pid,
+							command,
+							outcome,
+							at: new Date().toISOString(),
+						});
+					} catch {
+						// 生命周期日志损坏不能覆盖真实 shell 结果；成功路径随后还有
+						// Pi 原生 bashExecution，宿主会用它作 fail-closed 兜底。
+					}
+				}
+			},
+		};
+		return { operations };
+	});
+
 	// 真用户输入才更新合同。监督自动回灌是控制消息，不能污染用户要求、任务树或账本目标。
 	pi.on("input", (ev: unknown) => {
 		const e = ev as { text?: string };
 		const t = (e?.text ?? "").trim();
 		if (!t || isSupervisorDirective(t)) return undefined;
+		modelBudgetPauseRequested = false;
 		const previousTaskId = currentTaskContract?.taskId;
 		const previousVersion = currentTaskContract?.version ?? 0;
 		const previousState = loadState({ workdir: cwd, scopeId });
@@ -245,13 +290,61 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 		return undefined;
 	});
 
-	// 默认 pi 接近窗口上限才自动 compact；goal-mode 提前到 65%，用更小上下文换稳定速度。
-	pi.on("agent_end", (_ev: unknown, ctx) => {
+	// Pi 只会在整个 agent run 结束后检查压缩；长工具链可能在同一 run 内从
+	// 安全区一路增长到模型上限。每个工具回合结束时按当前模型的
+	// contextWindow + maxTokens 复核；达到安全线后插入一条不污染用户任务的
+	// steering，让执行端先停止新增工具调用、交出进度，再进入 settled 压缩。
+	pi.on("turn_end", (ev: unknown, ctx) => {
+		const e = ev as { message?: { role?: string; stopReason?: string } };
+		if (modelBudgetPauseRequested || e.message?.role !== "assistant" || e.message.stopReason !== "toolUse") return;
+		const usage = ctx.getContextUsage();
+		const policy = modelCompactionPolicy(ctx.model, usage, Number(process.env.GOAL_MODE_COMPACT_PERCENT ?? 65));
+		if (!policy?.shouldCompact) return;
+		const entries = ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries();
+		if (!piHasCompactionWork(entries)) return;
+		modelBudgetPauseRequested = true;
+		writeContextStatus({
+			status: "checkpoint-requested",
+			model: policy.modelId,
+			tokens: policy.currentTokens,
+			contextWindow: policy.contextWindow,
+			maxOutputTokens: policy.maxOutputTokens,
+			triggerTokens: policy.triggerTokens,
+			triggerPercent: policy.triggerPercent,
+			message: "已到当前模型安全线，要求执行端先交出进度，随后压缩并继续",
+		});
+		pi.sendMessage(
+			{
+				customType: "goal-mode-model-context-checkpoint",
+				display: false,
+				content:
+					`当前模型 ${policy.modelId} 的上下文已到安全压缩线（约 ${Math.round(policy.triggerPercent)}%，` +
+					`${policy.currentTokens}/${policy.contextWindow} tokens；已为下一次输出预留 ${policy.reserveTokens} tokens）。` +
+					"立即停止发起新的工具调用，用简短可见文本说明已完成事实、未完成事项和唯一下一步，并明确写明“任务未完成，等待压缩后继续”。不要宣称完成。",
+			},
+			{ triggerTurn: true, deliverAs: "steer" },
+		);
+	});
+
+	// 默认 Pi 接近窗口上限才自动 compact；goal-mode 使用当前模型动态安全线。必须等
+	// agent_settled：agent_end 之后 Pi 还要处理错误重试、overflow 压缩续跑和
+	// queued continuation。若在 agent_end 抢先手动 compact，会吞掉原生续跑。
+	pi.on("agent_settled", (_ev: unknown, ctx) => {
 		previousTurnSettled = true;
 		const usage = ctx.getContextUsage();
 		if (!usage || usage.percent == null) return;
-		writeContextStatus({ status: "active", tokens: usage.tokens, contextWindow: usage.contextWindow, percent: usage.percent });
-		const threshold = Math.max(40, Math.min(85, Number(process.env.GOAL_MODE_COMPACT_PERCENT ?? 65)));
+		const policy = modelCompactionPolicy(ctx.model, usage, Number(process.env.GOAL_MODE_COMPACT_PERCENT ?? 65));
+		if (!policy) return;
+		writeContextStatus({
+			status: "active",
+			model: policy.modelId,
+			tokens: usage.tokens,
+			contextWindow: policy.contextWindow,
+			maxOutputTokens: policy.maxOutputTokens,
+			percent: usage.percent,
+			triggerTokens: policy.triggerTokens,
+			triggerPercent: policy.triggerPercent,
+		});
 		// 压缩器只处理当前分支（getBranch），而 getEntries 会包含用户从历史节点
 		// 分叉后放弃的所有旧对话。若拿全部分支估算，会把“旧分支很长、当前分支
 		// 很短”误判为可压缩，最终触发 Nothing to compact 并打断当前工作。
@@ -259,10 +352,14 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 		const historyChars = JSON.stringify(entries).length;
 		const hasCompressibleHistory = entries.length >= 12 && historyChars >= 80_000 && entries.length >= lastCompactionAttemptEntries + 8;
 		const coordinatedRequest = pendingSharedCompaction(cwd, "executor", scopeId);
-		if ((usage.percent < threshold && !coordinatedRequest) || compacting || !hasCompressibleHistory) return;
+		if ((!policy.shouldCompact && !coordinatedRequest) || compacting || !hasCompressibleHistory) {
+			if (!compacting && !hasCompressibleHistory) modelBudgetPauseRequested = false;
+			return;
+		}
 		// 只要 Pi 自己认为没有可摘要的旧段，就绝不调用 ctx.compact；此前的
 		// “Nothing to compact” 正是本层估算与 Pi 的切点规则不一致造成的。
 		if (!piHasCompactionWork(entries)) {
+			modelBudgetPauseRequested = false;
 			lastCompactionAttemptEntries = entries.length;
 			if (coordinatedRequest) markCompactionParticipant(cwd, "executor", "skipped", coordinatedRequest, "当前分支没有可摘要的旧段，跳过压缩", scopeId);
 			writeContextStatus({ status: "active", tokens: usage.tokens, contextWindow: usage.contextWindow, percent: usage.percent, message: "当前上下文主要是保留段或固定提示，暂无可安全摘要的旧内容" });
@@ -294,11 +391,13 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 				`\n删除：与上述任务契约无关的重复 skill 正文、原始工具长输出、已被替代的草稿、重复解释和与当前点无关的旧细节。不要把不确定内容总结成事实。`,
 			onComplete: () => {
 				compacting = false;
+				modelBudgetPauseRequested = false;
 				markCompactionParticipant(cwd, "executor", "compacted", checkpoint, "", scopeId);
 				writeContextStatus({ status: "compacted", percent: null, message: "上下文已压缩，关键工作状态已保留" });
 			},
 			onError: (error) => {
 				compacting = false;
+				modelBudgetPauseRequested = false;
 				markCompactionParticipant(cwd, "executor", /Nothing to compact|session too small/i.test(error.message) ? "skipped" : "error", checkpoint, error.message, scopeId);
 				if (/Nothing to compact|session too small/i.test(error.message)) {
 					writeContextStatus({ status: "active", tokens: usage.tokens, contextWindow: usage.contextWindow, percent: usage.percent, message: "固定提示占用较高，当前消息历史还不需要压缩" });
@@ -397,30 +496,26 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 		},
 	});
 
-	if (!queueWorkerMode) pi.registerTool({
+	pi.registerTool({
 		name: "create_work_queue",
 		label: "Create Work Queue",
-		description: "当同一个处理动作要重复应用到几十/几百条独立记录时，把每条记录变成一个隔离 prompt。固定继承主目标、全部用户要求和引用 skill；可选并行子会话，队列由应用服务持续调度。不要用它拆有先后依赖的阶段。",
+		description: "当同一个处理动作要重复应用到多条独立记录时，为每条记录准备完整消息。队列只负责创建普通新会话并发送首条消息；每个会话之后独立运行和验收。不要用它拆有先后依赖的阶段。",
 		parameters: Type.Object({
 			title: Type.String({ description: "用户可识别的队列名称" }),
-			item_prompt_template: Type.String({ description: "每一条都执行的固定动作和验收标准，可用 {{source_key}}、{{item_id}} 占位" }),
+			item_prompt_template: Type.String({ description: "每个普通会话收到的任务说明，可用 {{source_key}}、{{item_id}}、{{item}} 占位" }),
 			items: Type.Array(Type.Object({
 				source_key: Type.String({ description: "稳定、唯一的记录键" }),
 				payload_json: Type.String({ description: "当前记录完整输入的 JSON object 字符串" }),
 			}), { minItems: 1, maxItems: 10000 }),
-			review_policy: Type.Optional(Type.Union([Type.Literal("always"), Type.Literal("when_needed"), Type.Literal("never")])),
-			parallel_enabled: Type.Optional(Type.Boolean({ description: "是否开启 2-4 个独立子会话并发" })),
-			concurrency: Type.Optional(Type.Number({ minimum: 1, maximum: 4 })),
-			require_evidence: Type.Optional(Type.Boolean()),
-			require_read_after_write: Type.Optional(Type.Boolean()),
-			max_semantic_redos: Type.Optional(Type.Number({ minimum: 0, description: "单条结构/证据不达标时自动重做次数" })),
-			max_transient_retries: Type.Optional(Type.Number({ minimum: 0, maximum: MAX_AGENT_RETRIES, description: `单条网络/5xx/429 最多重试次数，上限 ${MAX_AGENT_RETRIES}` })),
-			item_timeout_minutes: Type.Optional(Type.Number({ minimum: 0, description: "单条墙钟预算；0 或不填表示不限时" })),
-			start_immediately: Type.Optional(Type.Boolean({ description: "应用服务在线时创建后立即运行；否则保留为待开始" })),
+			parallel_enabled: Type.Optional(Type.Boolean({ description: "是否并发创建普通会话；默认开启且并发数为 2，只有显式设为 false 才串行创建" })),
+			concurrency: Type.Optional(Type.Number({ minimum: 1, maximum: 4, description: "并发会话数，默认为 2；parallel_enabled=false 时固定为 1" })),
+			start_immediately: Type.Optional(Type.Boolean({ description: "应用服务在线时立即开始创建会话；否则保留为待派发" })),
 		}),
 		execute: async (_id, p) => {
 			const text = (s: string) => ({ content: [{ type: "text" as const, text: s }], details: {} });
 			try {
+				// Queue 是可选插件：普通会话扩展本身不能因 Queue 模块缺席而加载失败。
+				const { createAgentQueue } = await import("./queue-builder.ts");
 				const items = (p.items ?? []).map((item) => {
 					let payload: unknown;
 					try { payload = JSON.parse(item.payload_json); }
@@ -432,14 +527,8 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 					title: p.title,
 					itemPromptTemplate: p.item_prompt_template,
 					items,
-					reviewPolicy: p.review_policy ?? "when_needed",
-					parallelEnabled: p.parallel_enabled ?? false,
+					parallelEnabled: p.parallel_enabled ?? true,
 					concurrency: p.concurrency ?? 2,
-					requireEvidence: p.require_evidence ?? false,
-					requireReadAfterWrite: p.require_read_after_write ?? false,
-					maxSemanticRedos: p.max_semantic_redos,
-					maxTransientRetries: p.max_transient_retries,
-					itemTimeoutMs: p.item_timeout_minutes == null ? 0 : Math.max(0, p.item_timeout_minutes * 60_000),
 				});
 				let started = false;
 				if (p.start_immediately) {
@@ -452,7 +541,7 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 					} catch { /* CLI 单独运行时没有应用服务；队列仍已耐久保存 */ }
 				}
 				const snapshot = store.getSnapshot();
-				return text(`队列已创建：${snapshot.title}\nqueue_id=${store.queueId}\nItem=${snapshot.items.length}，并发=${snapshot.configuredConcurrency}，状态=${started ? "运行中" : "待开始"}。固定任务契约和 ${snapshot.items.length} 份输入已分别落盘；后续每个 worker 只会看到当前一条。${p.start_immediately && !started ? " 当前未连上应用调度服务，请在项目页点击“开始”。" : ""}`);
+				return text(`队列已创建：${snapshot.title}\nqueue_id=${store.queueId}\n消息=${snapshot.items.length}，同时创建会话数=${snapshot.dispatchConcurrency}，状态=${started ? "派发中" : "待派发"}。队列只负责为每条消息创建一个普通会话并发送首条消息；会话随后独立运行。${p.start_immediately && !started ? " 当前未连上应用调度服务，请在项目页点击“开始派发”。" : ""}`);
 			} catch (error) {
 				return text(`队列创建失败：${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -487,12 +576,12 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 			const notDoing = (p.not_doing ?? []).map((x) => x.trim()).filter(Boolean);
 			const nextTrigger = (p.next_trigger ?? "").trim();
 			const fullTask = taskContractText(currentTaskContract);
-			if (!queueWorkerMode && needsWorkBreakdown(fullTask)) {
+			if (needsWorkBreakdown(fullTask)) {
 				const plan = loadProgressivePlan(cwd, scopeId);
 				if (!plan.items.length || plan.taskId !== currentTaskContract.taskId || plan.contractVersion !== currentTaskContract.version)
 					return text("拒绝：这是大任务，但渐进计划不是当前合同版本。先调 plan_work 按最新版要求重建，再只选择第一项建立最小模型。");
 			}
-			if (!queueWorkerMode && needsGoalLedger(currentTaskContract, currentTask)) {
+			if (needsGoalLedger(currentTaskContract, currentTask)) {
 				const ledger = loadGoalLedger(cwd, scopeId);
 				if (!ledger.items.length || ledger.taskId !== currentTaskContract.taskId || ledger.contractVersion !== currentTaskContract.version)
 					return text("拒绝：这是多流程目标，但目标账本不是当前合同版本。先调 set_goal_ledger 覆盖最新版全部要求；未核验不能交付。");

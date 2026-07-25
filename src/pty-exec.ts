@@ -6,6 +6,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import * as pty from "node-pty";
 import { envWithLocalPath, findPi } from "./local-env.ts";
 import { MAX_AGENT_RETRIES, retryDelayMs } from "./retry-policy.ts";
+import { prepareSessionWorkspace, sessionWorkspaceInstruction } from "./session-workspace.ts";
+import {
+	classifyTerminalSubmission,
+	MAX_RELIABLE_TERMINAL_INPUT_BYTES,
+	type TerminalSubmissionKind,
+} from "./terminal-input-protocol.ts";
 
 /**
  * 用 --ignore-scripts 装 node-pty 时，其 postinstall 被跳过，prebuild 的 spawn-helper
@@ -31,6 +37,8 @@ function ensureSpawnHelperExec(): void {
 export interface PtyExec {
 	pty: pty.IPty;
 	sessionDir: string;
+	/** 本会话独占的文件产出目录；旧会话无工作区时等于项目 cwd。 */
+	workspaceDir: string;
 	/** 会话 id（目录名）。历史条目记它，之后点历史能把当时的聊天记录调出来。 */
 	sessionId: string;
 }
@@ -62,10 +70,15 @@ export function spawnPiPty(opts: {
 	const sessionId = opts.resumeSessionId || opts.sessionId || createSessionId();
 	const sessionDir = join(opts.cwd, ".goal-mode-pi", "sessions", sessionId);
 	mkdirSync(sessionDir, { recursive: true });
+	const workspaceDir = prepareSessionWorkspace(opts.cwd, sessionId, {
+		resumeExistingSession: !!opts.resumeSessionId,
+	});
 	// --offline 只关"启动期网络操作"（更新检查横幅），不影响运行时联网工具；让终端一开局更干净
 	const args = ["--session-dir", sessionDir, "--offline"];
 	if (opts.resumeSessionId) args.push("--continue"); // 续接该目录里最近的会话
-	if (opts.appendSystemPrompt) args.push("--append-system-prompt", opts.appendSystemPrompt);
+	const workspaceInstruction = sessionWorkspaceInstruction(opts.cwd, workspaceDir);
+	const appendedPrompt = [opts.appendSystemPrompt, workspaceInstruction].filter(Boolean).join("\n\n");
+	if (appendedPrompt) args.push("--append-system-prompt", appendedPrompt);
 	// 思维链插件：复杂产出前先画图是必然过程（工具层强制），两个执行端入口都自动带上
 	const thinkingExt = join(dirname(fileURLToPath(import.meta.url)), "thinking-chain-extension.ts");
 	if (existsSync(thinkingExt)) args.push("--extension", thinkingExt);
@@ -79,35 +92,51 @@ export function spawnPiPty(opts: {
 		if (!childEnv.NODE_OPTIONS?.includes(importOption)) childEnv.NODE_OPTIONS = [childEnv.NODE_OPTIONS, importOption].filter(Boolean).join(" ");
 		childEnv.GOAL_MODE_PI_RETRY_POLICY = "1";
 	}
+	childEnv.GOAL_MODE_PI_PROJECT_CWD = opts.cwd;
+	childEnv.GOAL_MODE_PI_SESSION_WORKSPACE = workspaceDir;
 	const proc = pty.spawn(findPi(), args, {
 		name: "xterm-256color",
 		cols: opts.cols ?? 100,
 		rows: opts.rows ?? 30,
-		cwd: opts.cwd,
+		cwd: workspaceDir,
 		env: childEnv, // .app 启动时 PATH 精简，还原后 pi 才能找到它的依赖
 	});
-	return { pty: proc, sessionDir, sessionId };
+	return { pty: proc, sessionDir, workspaceDir, sessionId };
 }
 
 export interface RecoveringPty {
-	write(data: string): void;
+	/** true 表示文本已写入当前 PTY，或完整进入可恢复缓冲。 */
+	write(data: string): boolean;
+	/** 可靠协议专用：只有真正写入当前 PTY 才返回 true，绝不复制到另一层内存缓冲。 */
+	writeReliable(data: string): boolean;
 	resize(cols: number, rows: number): void;
 	kill(signal?: string): void;
 	onData(listener: (data: string) => void): { dispose(): void };
 	onExit(listener: (event: { exitCode: number; signal?: number }) => void): { dispose(): void };
+	/** 缓冲腾出空间或恢复进程重新可写时通知宿主重试尚未 ACK 的可靠帧。 */
+	onWritable(listener: () => void): { dispose(): void };
 }
 
 export interface RecoveringPtyExec {
 	pty: RecoveringPty;
 	sessionDir: string;
+	workspaceDir: string;
 	sessionId: string;
 	hasTurnInFlight(): boolean;
+	/** 已真实写入 PTY 的最近提交；空提交和本地命令也计数，供宿主建立分类屏障。 */
+	submissionState(): { version: number; kind: TerminalSubmissionKind };
 	/** 只返回尚未写入任何 PTY 的输入；可安全转移到新的 WebSocket wrapper。 */
 	pendingInput(): string;
+	/** 已写入旧 PTY、但尚未按 Enter 提交的原始编辑序列；换 owner 时必须重放到新 PTY。 */
+	pendingEditorInput(): string;
 	/** 终止当前 PTY/进程组并等待退出；false 表示未确认终止，宿主不得启动同 session 新进程。 */
 	stopAndWait(timeoutMs?: number): Promise<boolean>;
 	/** 一轮真实完成后清零进程级恢复预算。 */
 	markStable(): void;
+	/** SessionWatch 看到真实 user message 后校正历史导航等无法从按键镜像确认的 turn。 */
+	markTurnInFlight(): void;
+	/** 仅撤销对应 unknown 提交的推测恢复态；已确认任务和其它提交不受影响。 */
+	clearSpeculativeTurn(submissionVersion: number): void;
 }
 
 export interface ProcessGroupOps {
@@ -165,10 +194,16 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 		onRestartsExhausted,
 		...spawnOptions
 	} = opts;
+	if (Buffer.byteLength(initialPendingInput) > MAX_RELIABLE_TERMINAL_INPUT_BYTES) {
+		throw new Error(`初始待交接输入超过 ${MAX_RELIABLE_TERMINAL_INPUT_BYTES} 字节，拒绝静默截断`);
+	}
 	// 先固定会话 id，这样首次 pty.spawn 同步抛错时也能在不改变
 	// spawnRecoveringPiPty 同步 API 的前提下，续接同一目录完成后续 20 次尝试。
 	const allocatedSessionId = spawnOptions.resumeSessionId || spawnOptions.sessionId || createSessionId();
 	const allocatedSessionDir = join(spawnOptions.cwd, ".goal-mode-pi", "sessions", allocatedSessionId);
+	const allocatedWorkspaceDir = spawnOptions.resumeSessionId
+		? prepareSessionWorkspace(spawnOptions.cwd, allocatedSessionId, { resumeExistingSession: true })
+		: prepareSessionWorkspace(spawnOptions.cwd, allocatedSessionId);
 	let first: PtyExec | undefined;
 	let initialSpawnError: unknown;
 	try {
@@ -178,8 +213,10 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 	}
 	const stableSessionId = first?.sessionId ?? allocatedSessionId;
 	const stableSessionDir = first?.sessionDir ?? allocatedSessionDir;
+	const stableWorkspaceDir = first?.workspaceDir ?? allocatedWorkspaceDir;
 	const dataListeners = new Set<(data: string) => void>();
 	const exitListeners = new Set<(event: { exitCode: number; signal?: number }) => void>();
+	const writableListeners = new Set<() => void>();
 	let current: pty.IPty | undefined = first?.pty;
 	let acceptingInput = !!current && !initialTurnInFlight;
 	let hasStartedProcess = !!first;
@@ -192,11 +229,22 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 	let resumeTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastCols = spawnOptions.cols ?? 100;
 	let lastRows = spawnOptions.rows ?? 30;
-	let pendingInput = String(initialPendingInput).slice(-65_536);
+	let pendingInput = String(initialPendingInput);
+	let confirmedTurnInFlight = initialTurnInFlight;
+	const speculativeTurnVersions = new Set<number>();
 	let turnInFlight = initialTurnInFlight;
 	let recoveryPending = initialTurnInFlight;
 	let deliveredEditorText = "";
+	let replayEditorInput = "";
 	let bracketedPaste = false;
+	let pendingEscapeSequence = "";
+	let skipPasteLineFeed = false;
+	let deliveredSubmissionVersion = 0;
+	let latestSubmissionKind: TerminalSubmissionKind = "empty";
+	let editorStateUnknown = false;
+	const refreshTurnInFlight = (): void => {
+		turnInFlight = confirmedTurnInFlight || speculativeTurnVersions.size > 0;
+	};
 	const groupOps: ProcessGroupOps = processGroupOps ?? {
 		signal(groupId, signal) {
 			process.kill(-groupId, signal);
@@ -295,60 +343,116 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 		}
 		return true;
 	};
-	const TUI_ONLY_COMMANDS = new Set([
-		"/settings", "/scoped-models", "/model", "/export", "/import", "/share", "/copy", "/name",
-		"/session", "/changelog", "/hotkeys", "/fork", "/clone", "/tree", "/trust", "/login", "/logout",
-		"/new", "/compact", "/reload", "/debug", "/arminsayshi", "/dementedelves", "/resume", "/quit",
-	]);
-	const isTuiOnlySubmission = (text: string): boolean => {
-		const command = text.trim().split(/\s+/, 1)[0] ?? "";
-		return TUI_ONLY_COMMANDS.has(command);
-	};
 	const deleteLastCodePoint = (text: string): string => Array.from(text).slice(0, -1).join("");
+	const BRACKETED_PASTE_START = "\x1b[200~";
+	const BRACKETED_PASTE_END = "\x1b[201~";
+	const consumeEditorCharacter = (char: string): boolean => {
+		if (bracketedPaste) {
+			if (char === "\r") {
+				deliveredEditorText += "\n";
+				skipPasteLineFeed = true;
+			} else if (char === "\n") {
+				if (skipPasteLineFeed) skipPasteLineFeed = false;
+				else deliveredEditorText += "\n";
+			} else {
+				skipPasteLineFeed = false;
+				if (char >= " ") deliveredEditorText += char;
+			}
+			return false;
+		}
+		skipPasteLineFeed = false;
+		if (char === "\r" || char === "\n") {
+			latestSubmissionKind = classifyTerminalSubmission(deliveredEditorText, editorStateUnknown);
+			deliveredEditorText = "";
+			replayEditorInput = "";
+			deliveredSubmissionVersion++;
+			// 本地 /settings、/model 等可能打开可搜索 overlay；其中的 Enter
+			// 只是选择，不是 prompt。保持 unknown，直到 Esc 或真实 user-task
+			// 校正，避免把 selector 搜索词永久登记成 ordinary 在途任务。
+			editorStateUnknown = latestSubmissionKind === "tui" || latestSubmissionKind === "unknown";
+			if (latestSubmissionKind === "ordinary") confirmedTurnInFlight = true;
+			else if (latestSubmissionKind === "unknown") speculativeTurnVersions.add(deliveredSubmissionVersion);
+			refreshTurnInFlight();
+			return latestSubmissionKind === "ordinary" || latestSubmissionKind === "unknown";
+		}
+		if (char === "\x7f" || char === "\b") {
+			deliveredEditorText = deleteLastCodePoint(deliveredEditorText);
+		} else if (char === "\x15") {
+			replayEditorInput = "";
+			deliveredEditorText = ""; // Ctrl-U 只清当前输入；在 selector 中不会退出 overlay
+		} else if (char === "\x03") {
+			replayEditorInput = "";
+			deliveredEditorText = ""; // Ctrl-C 回到主输入流
+			editorStateUnknown = false;
+		} else if (char === "\x17") {
+			deliveredEditorText = deliveredEditorText.replace(/\s*\S+\s*$/, ""); // Ctrl-W
+		} else if (char === "\t" || char >= " ") {
+			deliveredEditorText += char;
+		}
+		return false;
+	};
 	/**
 	 * 只在 Pi 真正收到一条普通 prompt 的提交键时返回 true。
 	 * 这不是完整的终端编辑器；它只镜像判断空 Enter、Pi 内置命令和普通 prompt 所需的最小状态。
+	 * escape 状态必须跨 write 保留：WebSocket/恢复交接可以把 bracketed-paste
+	 * 的 6 字节边界拆开，但底层 PTY 仍会把它们视为同一条字节流。
 	 */
 	const noteDeliveredInput = (data: string): boolean => {
 		let startsTurn = false;
-		for (let index = 0; index < data.length;) {
-			if (data.startsWith("\x1b[200~", index)) {
-				bracketedPaste = true;
-				index += 6;
+		for (const char of data) {
+			replayEditorInput += char;
+			if (!pendingEscapeSequence) {
+				if (char === "\x1b") pendingEscapeSequence = char;
+				else if (consumeEditorCharacter(char)) startsTurn = true;
 				continue;
 			}
-			if (data.startsWith("\x1b[201~", index)) {
-				bracketedPaste = false;
-				index += 6;
-				continue;
-			}
-			const char = data[index]!;
+
+			pendingEscapeSequence += char;
 			if (bracketedPaste) {
-				if (char === "\r") {
-					if (data[index + 1] === "\n") index++;
-					deliveredEditorText += "\n";
-				} else if (char === "\n" || char >= " ") deliveredEditorText += char;
-				index++;
+				if (pendingEscapeSequence === BRACKETED_PASTE_END) {
+					pendingEscapeSequence = "";
+					bracketedPaste = false;
+					skipPasteLineFeed = false;
+					continue;
+				}
+				if (BRACKETED_PASTE_END.startsWith(pendingEscapeSequence)) continue;
+				// 粘贴正文里的非结束 ESC 序列仍是正文；ESC 本身不可见，
+				// 其余字节按普通粘贴内容消费。
+				const literal = pendingEscapeSequence.slice(1);
+				pendingEscapeSequence = "";
+				for (const pendingChar of literal) consumeEditorCharacter(pendingChar);
 				continue;
 			}
-			if (char === "\r" || char === "\n") {
-				const submitted = deliveredEditorText.trim();
-				deliveredEditorText = "";
-				if (submitted && !isTuiOnlySubmission(submitted)) startsTurn = true;
-				index++;
+
+			if (pendingEscapeSequence === BRACKETED_PASTE_START) {
+				pendingEscapeSequence = "";
+				bracketedPaste = true;
+				skipPasteLineFeed = false;
 				continue;
 			}
-			if (char === "\x7f" || char === "\b") deliveredEditorText = deleteLastCodePoint(deliveredEditorText);
-			else if (char === "\x15" || char === "\x03") deliveredEditorText = ""; // Ctrl-U / Ctrl-C
-			else if (char === "\x17") deliveredEditorText = deliveredEditorText.replace(/\s*\S+\s*$/, ""); // Ctrl-W
-			else if (char === "\x1b") {
-				// CSI/SS3 键（方向键等）只改变编辑位置，不应被当成提示词文本。
-				if (data[index + 1] === "[") {
-					index += 2;
-					while (index < data.length && !/[\x40-\x7e]/.test(data[index]!)) index++;
-				} else if (data[index + 1] === "O") index += Math.min(2, data.length - index - 1);
-			} else if (char === "\t" || char >= " ") deliveredEditorText += char;
-			index++;
+			if (pendingEscapeSequence.startsWith("\x1b[") && pendingEscapeSequence.length > 2) {
+				// CSI 在最终字节（0x40-0x7e）到达前跨 write 保留。
+				if (/[\x40-\x7e]/.test(char)) {
+					pendingEscapeSequence = "";
+					editorStateUnknown = true; // 光标/历史/Shift+Enter 后镜像文本不再足以分类
+				}
+				continue;
+			}
+			if (pendingEscapeSequence.startsWith("\x1bO")) {
+				if (pendingEscapeSequence.length >= 3) {
+					pendingEscapeSequence = ""; // SS3
+					editorStateUnknown = true;
+				}
+				continue;
+			}
+			if (pendingEscapeSequence === "\x1b" || pendingEscapeSequence === "\x1b[") continue;
+			// Alt+普通字符：ESC 是控制键，后续字符仍按编辑文本处理。
+			const literal = pendingEscapeSequence.slice(1);
+			pendingEscapeSequence = "";
+			editorStateUnknown = true;
+			for (const pendingChar of literal) {
+				if (consumeEditorCharacter(pendingChar)) startsTurn = true;
+			}
 		}
 		return startsTurn;
 	};
@@ -358,6 +462,9 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 		} catch {
 			// 生命周期通知只是观测钩子，绝不能改变进程所有权或打断恢复状态机。
 		}
+	};
+	const notifyWritable = (): void => {
+		for (const listener of writableListeners) notify(listener);
 	};
 
 	const resumeCurrentTurn = (): void => {
@@ -372,8 +479,11 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 		if (queued) {
 			current.write(queued);
 			// 只有真正交给 PTY 的普通 prompt 提交键才代表在途 turn。
-			if (noteDeliveredInput(queued)) turnInFlight = true;
+			noteDeliveredInput(queued);
 		}
+		// pendingInput 已完整交给当前 PTY；宿主现在可以继续灌入仍在 handoff
+		// 中等待 ACK 的帧，不能要求客户端额外发一帧来“碰醒”恢复。
+		notifyWritable();
 	};
 
 	const finalExit = (event: { exitCode: number; signal?: number }): void => {
@@ -449,6 +559,15 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 			acceptingInput = false;
 			deliveredEditorText = "";
 			bracketedPaste = false;
+			pendingEscapeSequence = "";
+			skipPasteLineFeed = false;
+			editorStateUnknown = false;
+			// PTY 退出会丢掉屏幕里的未提交编辑态。把精确按键序列移回待写缓冲，
+			// 新进程续接后重放；它没有 Enter，因此不会重复提交任何任务。
+			if (replayEditorInput) {
+				pendingInput = `${replayEditorInput}${pendingInput}`;
+				replayEditorInput = "";
+			}
 			recoveryPending = turnInFlight;
 			// leader 退出不代表它启动的工具子进程已退出。任何新 Pi spawn
 			// 都必须先跨过这个进程组清理屏障，否则同 session 可能双写。
@@ -480,22 +599,57 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 
 	const handle: RecoveringPty = {
 		write(data) {
-			if (stopped || finalized) return;
+			if (stopped || finalized) return false;
 			if (data === "\x1b") {
 				// 断线期 Esc 表示用户撤销整个未完成 turn：既不能重启恢复轮，
 				// 也不能在新进程上线后偷偷提交之前缓冲的 Enter/文本。
+				confirmedTurnInFlight = false;
+				speculativeTurnVersions.clear();
 				turnInFlight = false;
 				recoveryPending = false;
 				pendingInput = "";
 				deliveredEditorText = "";
+				replayEditorInput = "";
 				bracketedPaste = false;
+				pendingEscapeSequence = "";
+				skipPasteLineFeed = false;
+				editorStateUnknown = false;
 				if (current && acceptingInput) current.write(data);
-				return;
+				notifyWritable();
+				return true;
 			}
 			if (current && acceptingInput) {
 				current.write(data);
-				if (noteDeliveredInput(data)) turnInFlight = true;
-			} else pendingInput = `${pendingInput}${data}`.slice(-65_536);
+				noteDeliveredInput(data);
+				return true;
+			}
+			const nextPendingInput = `${pendingInput}${data}`;
+			if (Buffer.byteLength(nextPendingInput) > MAX_RELIABLE_TERMINAL_INPUT_BYTES) return false;
+			pendingInput = nextPendingInput;
+			return true;
+		},
+		writeReliable(data) {
+			if (stopped || finalized) return false;
+			if (data === "\x1b") {
+				confirmedTurnInFlight = false;
+				speculativeTurnVersions.clear();
+				turnInFlight = false;
+				recoveryPending = false;
+				pendingInput = "";
+				deliveredEditorText = "";
+				replayEditorInput = "";
+				bracketedPaste = false;
+				pendingEscapeSequence = "";
+				skipPasteLineFeed = false;
+				editorStateUnknown = false;
+				if (current && acceptingInput) current.write(data);
+				notifyWritable();
+				return true;
+			}
+			if (!current || !acceptingInput) return false;
+			current.write(data);
+			noteDeliveredInput(data);
+			return true;
 		},
 		resize(cols, rows) {
 			lastCols = Math.max(1, Math.floor(cols));
@@ -541,6 +695,10 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 			exitListeners.add(listener);
 			return { dispose: () => exitListeners.delete(listener) };
 		},
+		onWritable(listener) {
+			writableListeners.add(listener);
+			return { dispose: () => writableListeners.delete(listener) };
+		},
 	};
 
 	const waitForTermination = async (timeoutMs: number): Promise<boolean> => {
@@ -585,18 +743,39 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 	return {
 		pty: handle,
 		sessionDir: stableSessionDir,
+		workspaceDir: stableWorkspaceDir,
 		sessionId: stableSessionId,
 		hasTurnInFlight() {
 			return turnInFlight;
 		},
+		submissionState() {
+			return { version: deliveredSubmissionVersion, kind: latestSubmissionKind };
+		},
 		pendingInput() {
 			return pendingInput;
+		},
+		pendingEditorInput() {
+			return replayEditorInput;
 		},
 		stopAndWait,
 		markStable() {
 			restartAttempts = 0;
-			turnInFlight = false;
+			confirmedTurnInFlight = false;
+			speculativeTurnVersions.clear();
+			refreshTurnInFlight();
 			recoveryPending = false;
+		},
+		markTurnInFlight() {
+			confirmedTurnInFlight = true;
+			// SessionWatch 已证明这次提交进入了真实 agent turn；此后 Pi 回到
+			// 主输入流，不再沿用历史导航/TUI overlay 的不确定编辑态。
+			editorStateUnknown = false;
+			refreshTurnInFlight();
+		},
+		clearSpeculativeTurn(submissionVersion) {
+			if (!speculativeTurnVersions.delete(submissionVersion)) return;
+			refreshTurnInFlight();
+			if (!turnInFlight) recoveryPending = false;
 		},
 	};
 }
