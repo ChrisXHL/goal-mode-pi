@@ -9,10 +9,11 @@ import { appendSupervisorMemory, appendUserMemory } from "./supervisor-memory.ts
 import { loadProgressivePlan, needsWorkBreakdown, progressivePlanBrief, saveProgressivePlan, validateWorkPlan, verifyProgressiveWorkItem, type WorkItem } from "./progressive-plan.ts";
 import { goalLedgerBrief, loadGoalLedger, needsGoalLedger, saveGoalLedger, validateGoalLedger, verifyLedgerItem, type GoalLedgerItem } from "./goal-ledger.ts";
 import { loadTaskContract, taskContractText } from "./task-contract.ts";
-import { coverage, isCurrentResearchLedger, isTextFetchBlocked, loadResearchLedger, researchCompletionProblem, saveResearchLedger, validateResearchFields, type ResearchAccess, type ResearchSourceKind } from "./research-ledger.ts";
+import { coverage, isCurrentResearchLedger, isTextFetchBlocked, loadResearchLedger, normalizeResearchAccess, normalizeResearchSourceKind, RESEARCH_ACCESS_VALUES, RESEARCH_SOURCE_KINDS, researchCompletionProblem, saveResearchLedger, validateResearchFields } from "./research-ledger.ts";
 import { isCurrentTaskLedger, loadTaskLedger, saveTaskLedger, taskCompletionProblem, validateRequirements, type AttemptOutcome, type BlockerKind, type EvidenceKind, type GapStatus } from "./task-ledger.ts";
 import { deriveExperienceCandidate, experiencePackText, promoteExperience, proposeExperience, recordExperienceOutcome, retrieveExperiencePack, reviseExperience, type ExperienceOutcome } from "./experience-engine.ts";
 import { freezeProblem, implementationProblem, isProductBuildTask, loadProductRequirements, saveProductRequirements, validateProductRequirements, type ProductRequirement } from "./product-requirement-ledger.ts";
+import { offloadLargeToolResult, registerCapabilityGateway } from "./capability-runtime.ts";
 
 /** inject_directive 的去向：监督作为用户代理，把明确命令交给 executor。 */
 export type SuggestFn = (message: string, urgent: boolean) => void;
@@ -99,6 +100,14 @@ export function createSupervisorExtension(
 ) {
 	return function supervisorExtension(pi: ExtensionAPI): void {
 		let userParticipationIssued = false;
+		registerCapabilityGateway(pi, () => state.workdir);
+		// 一些纯工具单元测试只提供 registerTool；真实 ExtensionAPI 始终有 on。
+		if (typeof pi.on === "function") {
+			pi.on("tool_result", (event) => offloadLargeToolResult(
+				event,
+				join(state.workdir, ".goal-mode-pi", "runs", state.scopeId || "supervisor", "tool-results"),
+			));
+		}
 		const sh = (cmd: string) =>
 			execFileSync("bash", ["-lc", cmd], { cwd: state.workdir, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
 
@@ -405,35 +414,48 @@ export function createSupervisorExtension(
 		pi.registerTool({
 			name: "record_research_visit",
 			label: "Record Research Visit",
-			description: "记录一页官方资料、附件、站内搜索或官方 AI 助手的真实访问结果。blocked 只表示当前通道受限，绝不能当作未公开。",
+			description: `记录一页资料的真实访问结果。source_kind 合法值：${RESEARCH_SOURCE_KINDS.join("、")}；access 合法值：${RESEARCH_ACCESS_VALUES.join("、")}。常见表达会自动归一化，例如 ok/success→read、official_site→official_page、third_party→independent。blocked 只表示当前通道受限，绝不能当作未公开。`,
 			parameters: Type.Object({
-				url: Type.String(), source_kind: Type.Union([Type.Literal("official_page"), Type.Literal("official_attachment"), Type.Literal("official_ai"), Type.Literal("official_api"), Type.Literal("independent"), Type.Literal("community")]),
-				access: Type.Union([Type.Literal("read"), Type.Literal("blocked"), Type.Literal("no_new_data"), Type.Literal("not_relevant")]), note: Type.String(),
+				url: Type.String(),
+				source_kind: Type.String({ description: `来源类别；合法值：${RESEARCH_SOURCE_KINDS.join(", ")}` }),
+				access: Type.String({ description: `访问结果；合法值：${RESEARCH_ACCESS_VALUES.join(", ")}` }),
+				note: Type.String(),
 			}),
 			execute: async (_id, params) => {
 				if (!isCurrent()) return stale();
 				const ledger = loadResearchLedger(state.workdir, state.scopeId);
 				if (!isCurrentResearchLedger(ledger, state.taskId, state.contractVersion)) return text("拒绝：先建立研究合同。");
-				ledger.visits.push({ url: params.url.trim(), sourceKind: params.source_kind as ResearchSourceKind, access: params.access as ResearchAccess, note: params.note.trim(), visitedAt: new Date().toISOString() });
+				const sourceKind = normalizeResearchSourceKind(params.source_kind);
+				if (!sourceKind) return text(`拒绝：source_kind=${JSON.stringify(params.source_kind)} 无法识别。合法值：${RESEARCH_SOURCE_KINDS.join("、")}。`);
+				const access = normalizeResearchAccess(params.access);
+				if (!access) return text(`拒绝：access=${JSON.stringify(params.access)} 无法识别。合法值：${RESEARCH_ACCESS_VALUES.join("、")}。`);
+				ledger.visits.push({ url: params.url.trim(), sourceKind, access, note: params.note.trim(), visitedAt: new Date().toISOString() });
 				saveResearchLedger(state.workdir, ledger, state.scopeId);
-				return text(`已记录访问：${params.access} ${params.url}`);
+				return text(`已记录访问：${access} ${params.url}（source_kind=${sourceKind}）`);
 			},
 		});
 
 		pi.registerTool({
 			name: "record_research_evidence",
 			label: "Record Research Evidence",
-			description: "把一个实际读到的字段值连同 URL、来源类别和独立来源键写入账本。多个转载若来自同一公告，independent_key 必须相同，不能伪装成交叉验证。",
+			description: `把实际读到的字段值连同 URL、来源类别和独立来源键写入账本。source_kind 合法值：${RESEARCH_SOURCE_KINDS.join("、")}；常见 official_site、third_party 会自动归一化。多个转载若来自同一公告，independent_key 必须相同，不能伪装成交叉验证。`,
 			parameters: Type.Object({
-				field_id: Type.String(), value: Type.String(), url: Type.String(), source_kind: Type.Union([Type.Literal("official_page"), Type.Literal("official_attachment"), Type.Literal("official_ai"), Type.Literal("official_api"), Type.Literal("independent"), Type.Literal("community")]), independent_key: Type.String(), note: Type.String(),
+				field_id: Type.String(),
+				value: Type.String(),
+				url: Type.String(),
+				source_kind: Type.String({ description: `来源类别；合法值：${RESEARCH_SOURCE_KINDS.join(", ")}` }),
+				independent_key: Type.String(),
+				note: Type.String(),
 			}),
 			execute: async (_id, params) => {
 				if (!isCurrent()) return stale();
 				const ledger = loadResearchLedger(state.workdir, state.scopeId);
 				if (!isCurrentResearchLedger(ledger, state.taskId, state.contractVersion)) return text("拒绝：先建立研究合同。");
 				if (!ledger.fields.some((field) => field.id === params.field_id.trim())) return text("拒绝：field_id 不在研究合同中。");
-				if (params.source_kind === "official_ai" && !params.note.trim()) return text("拒绝：官方 AI 回答必须写明它指向的页面、文档或仍待验证的缺口。");
-				ledger.evidence.push({ fieldId: params.field_id.trim(), value: params.value.trim(), url: params.url.trim(), sourceKind: params.source_kind as ResearchSourceKind, independentKey: params.independent_key.trim(), observedAt: new Date().toISOString(), note: params.note.trim() });
+				const sourceKind = normalizeResearchSourceKind(params.source_kind);
+				if (!sourceKind) return text(`拒绝：source_kind=${JSON.stringify(params.source_kind)} 无法识别。合法值：${RESEARCH_SOURCE_KINDS.join("、")}。`);
+				if (sourceKind === "official_ai" && !params.note.trim()) return text("拒绝：官方 AI 回答必须写明它指向的页面、文档或仍待验证的缺口。");
+				ledger.evidence.push({ fieldId: params.field_id.trim(), value: params.value.trim(), url: params.url.trim(), sourceKind, independentKey: params.independent_key.trim(), observedAt: new Date().toISOString(), note: params.note.trim() });
 				saveResearchLedger(state.workdir, ledger, state.scopeId);
 				return text(`已记录证据。当前覆盖：${coverage(ledger).map((row) => `${row.field.id}:${row.state}`).join("、")}`);
 			},

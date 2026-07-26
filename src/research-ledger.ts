@@ -1,8 +1,60 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export type ResearchSourceKind = "official_page" | "official_attachment" | "official_ai" | "official_api" | "independent" | "community";
-export type ResearchAccess = "read" | "blocked" | "no_new_data" | "not_relevant";
+export const RESEARCH_SOURCE_KINDS = ["official_page", "official_attachment", "official_ai", "official_api", "independent", "community"] as const;
+export const RESEARCH_ACCESS_VALUES = ["read", "blocked", "no_new_data", "not_relevant"] as const;
+
+export type ResearchSourceKind = typeof RESEARCH_SOURCE_KINDS[number];
+export type ResearchAccess = typeof RESEARCH_ACCESS_VALUES[number];
+
+const sourceKindAliases: Record<string, ResearchSourceKind> = {
+	official: "official_page",
+	official_site: "official_page",
+	official_website: "official_page",
+	official_webpage: "official_page",
+	official_home: "official_page",
+	official_root: "official_page",
+	official_document: "official_attachment",
+	official_doc: "official_attachment",
+	official_pdf: "official_attachment",
+	documentation: "official_attachment",
+	third_party: "independent",
+	thirdparty: "independent",
+	external: "independent",
+	independent_source: "independent",
+};
+
+const accessAliases: Record<string, ResearchAccess> = {
+	ok: "read",
+	success: "read",
+	full: "read",
+	granted: "read",
+	allowed: "read",
+	open: "read",
+	accessed: "read",
+	html: "read",
+	available: "read",
+	no_new_evidence: "no_new_data",
+	no_data: "no_new_data",
+	empty: "no_new_data",
+	irrelevant: "not_relevant",
+};
+
+function enumToken(value: unknown): string {
+	return String(value ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+export function normalizeResearchSourceKind(value: unknown): ResearchSourceKind | undefined {
+	const token = enumToken(value);
+	if (RESEARCH_SOURCE_KINDS.includes(token as ResearchSourceKind)) return token as ResearchSourceKind;
+	return sourceKindAliases[token];
+}
+
+export function normalizeResearchAccess(value: unknown): ResearchAccess | undefined {
+	const token = enumToken(value);
+	if (RESEARCH_ACCESS_VALUES.includes(token as ResearchAccess)) return token as ResearchAccess;
+	return accessAliases[token];
+}
 
 export interface ResearchField {
 	id: string;

@@ -24,8 +24,17 @@ t("冻结但未追溯实现不能完成", implementationProblem(loadProductRequi
 t("需求必须关联代码与测试", text(await tools.get("link_requirement_implementation").execute("3", { requirement_id: "REQ-1", code_evidence: "src/requirement-panel.ts 实现证据面板状态渲染", test_evidence: "tests/requirement-panel.test.mjs 覆盖冻结与反证展示" })).includes("已建立") && !implementationProblem(loadProductRequirements(work), "p1", 1));
 
 const executorWork = mkdtempSync(join(tmpdir(), "gm-product-executor-"));
-const handlers = {}, executorTools = new Map(); executorExtension({ on: (name, handler) => (handlers[name] = handler), registerTool: (tool) => executorTools.set(tool.name, tool), getCommands: () => [] });
-handlers.session_start({ cwd: executorWork }); handlers.input({ text: "实现产品需求证据面板并写代码" });
+const handlers = {}, executorTools = new Map(); let executorActiveTools = [];
+executorExtension({
+  on: (name, handler) => (handlers[name] = handler),
+  registerTool: (tool) => executorTools.set(tool.name, tool),
+  getCommands: () => [],
+  getAllTools: () => [...executorTools.values()].map((tool) => ({ ...tool, sourceInfo: { path: "<inline:1>" } })),
+  getActiveTools: () => executorActiveTools,
+  setActiveTools: (names) => { executorActiveTools = names; },
+});
+handlers.session_start({ cwd: executorWork, type: "session_start" }, { sessionManager: { getEntries: () => [] } });
+await handlers.input({ type: "input", text: "实现产品需求证据面板并写代码", source: "interactive" });
 await executorTools.get("plan_work").execute("plan", { items: [{ id: "requirements", title: "冻结产品需求", objective: "建立证据、反证和验收合同", depends_on: [], done_when: "需求被冻结" }, { id: "implementation", title: "实现需求面板", objective: "将冻结需求映射到代码", depends_on: ["requirements"], done_when: "代码与测试完成" }], current_id: "requirements" });
 const focus = executorTools.get("focus_step");
 await focus.execute("f", { point: "先实现需求证据面板的单一状态读取", first_principle: "未经验证且未冻结的需求不应进入任何实现代码", variables: ["冻结状态", "需求证据"], calculation: "冻结状态为真且存在支持证据时才允许进入编码", output: "给出允许编码或阻止编码的明确判定", baseline: "没有冻结记录和证据时一律阻止任何代码写入", done_when: "每次代码写入前均能判断该需求是否已经冻结", not_doing: ["暂不做完整界面"], next_trigger: "产品需求完成冻结并记录验收标准后才实现渲染" });

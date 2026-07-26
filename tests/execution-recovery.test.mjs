@@ -228,6 +228,30 @@ class FakePty {
   exec.pty.kill();
 }
 
+// 压缩/滚动后可能只残留不可见的控制序列；它不能永久挡住监督指令。
+// 自动清理必须先向真实 PTY 发 Ctrl-U，并且绝不能清除用户实际输入的文字。
+{
+  const ptys = [];
+  const exec = spawnRecoveringPiPty({
+    cwd: "/tmp/recovery-control-only-editor-test",
+    spawnFactory: (input) => {
+      const pty = new FakePty();
+      ptys.push(pty);
+      return { pty, sessionDir: "/tmp/recovery-control-only-editor-test/session", sessionId: input.sessionId || "control-only-editor-session" };
+    },
+  });
+  assert.equal(exec.pty.writeReliable("\x1b[A"), true);
+  assert.equal(exec.pendingEditorInput(), "\x1b[A");
+  assert.equal(exec.clearControlOnlyEditorInput(), true, "纯控制序列残留必须可安全恢复");
+  assert.equal(ptys[0].writes.at(-1), "\x15", "必须先清空终端真实编辑行，不能只清内存镜像");
+  assert.equal(exec.pendingEditorInput(), "");
+
+  assert.equal(exec.pty.writeReliable("\x1b[Adraft"), true);
+  assert.equal(exec.clearControlOnlyEditorInput(), false, "历史导航后存在真实文字时必须继续保护用户输入");
+  assert.equal(exec.pendingEditorInput(), "\x1b[Adraft");
+  exec.pty.kill();
+}
+
 // 断线期 Esc 取消未完成 turn：不恢活恢复指令，也不补发 Esc 前的危险输入。
 {
   const ptys = [];
@@ -447,6 +471,7 @@ class FakePty {
   exec.pty.writeReliable("\x1b[A\r");
   const confirmedHistoryVersion = exec.submissionState().version;
   exec.markTurnInFlight(); // SessionWatch 看到了真实历史 user message
+  assert.equal(exec.submissionState().kind, "ordinary", "真实 user-task 确认后必须退出 unknown/TUI 分类态");
   exec.clearSpeculativeTurn(confirmedHistoryVersion);
   assert.equal(exec.hasTurnInFlight(), true, "真实 user-task 的确认态不能被同版本分类 timer 清除");
   ptys.at(-1).exit(9);

@@ -74,7 +74,13 @@ export function spawnPiPty(opts: {
 		resumeExistingSession: !!opts.resumeSessionId,
 	});
 	// --offline 只关"启动期网络操作"（更新检查横幅），不影响运行时联网工具；让终端一开局更干净
-	const args = ["--session-dir", sessionDir, "--offline"];
+	// Skill 与可选扩展工具仍全部可发现、可激活，但不再把几百个 Skill 正文和
+	// 所有可选工具 schema 塞进每次模型请求。思维链扩展提供常驻搜索/激活入口。
+	const args = [
+		"--session-dir", sessionDir,
+		"--offline",
+		"--no-skills",
+	];
 	if (opts.resumeSessionId) args.push("--continue"); // 续接该目录里最近的会话
 	const workspaceInstruction = sessionWorkspaceInstruction(opts.cwd, workspaceDir);
 	const appendedPrompt = [opts.appendSystemPrompt, workspaceInstruction].filter(Boolean).join("\n\n");
@@ -129,6 +135,11 @@ export interface RecoveringPtyExec {
 	pendingInput(): string;
 	/** 已写入旧 PTY、但尚未按 Enter 提交的原始编辑序列；换 owner 时必须重放到新 PTY。 */
 	pendingEditorInput(): string;
+	/**
+	 * 清除只含终端控制序列、没有真实文字的未知编辑态。
+	 * 返回 true 表示已向当前 PTY 写入 Ctrl-U；真实用户文字和 TUI 状态永远不会被清除。
+	 */
+	clearControlOnlyEditorInput(): boolean;
 	/** 终止当前 PTY/进程组并等待退出；false 表示未确认终止，宿主不得启动同 session 新进程。 */
 	stopAndWait(timeoutMs?: number): Promise<boolean>;
 	/** 一轮真实完成后清零进程级恢复预算。 */
@@ -757,6 +768,30 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 		pendingEditorInput() {
 			return replayEditorInput;
 		},
+		clearControlOnlyEditorInput() {
+			if (
+				stopped
+				|| finalized
+				|| !current
+				|| !acceptingInput
+				|| turnInFlight
+				|| !replayEditorInput
+				|| deliveredEditorText
+				|| !editorStateUnknown
+				|| pendingEscapeSequence
+				|| bracketedPaste
+				|| latestSubmissionKind === "tui"
+				|| latestSubmissionKind === "unknown"
+			) return false;
+			current.write("\x15");
+			replayEditorInput = "";
+			deliveredEditorText = "";
+			bracketedPaste = false;
+			pendingEscapeSequence = "";
+			skipPasteLineFeed = false;
+			editorStateUnknown = false;
+			return true;
+		},
 		stopAndWait,
 		markStable() {
 			restartAttempts = 0;
@@ -768,8 +803,9 @@ export function spawnRecoveringPiPty(opts: RecoveringPiPtyOptions): RecoveringPt
 		markTurnInFlight() {
 			confirmedTurnInFlight = true;
 			// SessionWatch 已证明这次提交进入了真实 agent turn；此后 Pi 回到
-			// 主输入流，不再沿用历史导航/TUI overlay 的不确定编辑态。
+			// 主输入流，不再沿用历史导航/TUI overlay 的不确定编辑态或分类。
 			editorStateUnknown = false;
+			latestSubmissionKind = "ordinary";
 			refreshTurnInFlight();
 		},
 		clearSpeculativeTurn(submissionVersion) {

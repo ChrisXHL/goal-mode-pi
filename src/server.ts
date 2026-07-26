@@ -2083,13 +2083,69 @@ wss.on("connection", async (ws, req) => {
 		return { state: "reviewing", assistantText: outcome.assistantText };
 	};
 	let supervisorDirectiveDrainRunning = false;
+	let supervisorDirectiveRetryTimer: ReturnType<typeof setTimeout> | undefined;
+	let supervisorDirectiveWaitNoticeKey = "";
+	const executorCompactionPending = (): boolean => {
+		try {
+			const file = join(cwd, ".goal-mode-pi", "runs", exec.sessionId, "context", "latest.json");
+			const status = JSON.parse(readFileSync(file, "utf8")) as { status?: string; updatedAt?: string };
+			if (status.status !== "checkpoint-requested" && status.status !== "compacting") return false;
+			const updatedAt = Date.parse(status.updatedAt ?? "");
+			// 崩溃遗留的旧状态不能永久挡住派发；真实压缩会持续在五分钟内收口。
+			return Number.isFinite(updatedAt) && Date.now() - updatedAt < 5 * 60_000;
+		} catch {
+			return false;
+		}
+	};
+	const scheduleSupervisorDirectiveRetry = (commandId: string, reason: string) => {
+		const noticeKey = `${commandId}:${reason}`;
+		if (supervisorDirectiveWaitNoticeKey !== noticeKey) {
+			supervisorDirectiveWaitNoticeKey = noticeKey;
+			broadcastRun({
+				kind: "log",
+				level: "info",
+				text: `监督指令 ${commandId.slice(0, 8)} 正在等待派发：${reason}；屏障释放后会自动发送`,
+			});
+		}
+		if (supervisorDirectiveRetryTimer) return;
+		supervisorDirectiveRetryTimer = setTimeout(() => {
+			supervisorDirectiveRetryTimer = undefined;
+			drainPendingSupervisorDirective();
+		}, 300);
+		supervisorDirectiveRetryTimer.unref?.();
+	};
+	const supervisorDirectiveBlockReason = (): string | undefined => {
+		if (executorCompactionPending()) return "执行端正在压缩上下文";
+		if (shellClassificationTransferInProgress) return "正在确认刚提交的是任务还是本地命令";
+		if (queueInputAwaitingClassification) return "刚提交的输入尚未被真实会话确认";
+		if (activeBashCommands.size > 0) return "执行端仍有本地命令在运行";
+		if (exec.hasTurnInFlight()) return "执行端当前一轮尚未结束";
+		if (pendingRunInputs.pendingInputs(runToken, connectionId).length > 0) return "用户输入仍在可靠交接";
+		if (exec.pendingInput()) return "执行端恢复输入尚未写入";
+		if (exec.pendingEditorInput()) {
+			if (exec.clearControlOnlyEditorInput()) return undefined;
+			return "用户仍有未提交的编辑内容";
+		}
+		return undefined;
+	};
 	drainPendingSupervisorDirective = () => {
 		if (supervisorDirectiveDrainRunning || runtimeStopping || !ownsConnectionClaim()) return;
 		const command = supervisor.pendingDirectiveCommand();
-		if (!command || command.status !== "queued") return;
-		// 用户正在编辑或尚有可靠输入时先让用户通道完整落地，不能把监督文本拼进同一行。
-		if (shellClassificationTransferInProgress || queueInputAwaitingClassification || activeBashCommands.size > 0 || exec.hasTurnInFlight()
-			|| pendingRunInputs.pendingInputs(runToken, connectionId).length > 0 || exec.pendingInput() || exec.pendingEditorInput()) return;
+		if (!command || command.status !== "queued") {
+			supervisorDirectiveWaitNoticeKey = "";
+			return;
+		}
+		// Pi 在 compact 期间收到新 user message 会显示 “Queued message for after
+		// compaction”；用户再输入或控制端抢占时会把压缩取消并留下 Operation
+		// aborted。所有瞬时屏障都只延后、不丢失，并由同一个定时器持续重试。
+		// 旧实现只对 compaction 重试，其它分支一次 return 后可能再也没有事件唤醒，
+		// 造成 attempts=0 永久 queued。
+		const blockReason = supervisorDirectiveBlockReason();
+		if (blockReason) {
+			scheduleSupervisorDirectiveRetry(command.commandId, blockReason);
+			return;
+		}
+		supervisorDirectiveWaitNoticeKey = "";
 		supervisorDirectiveDrainRunning = true;
 		try {
 			const delivered = exec.pty.writeReliable(`${command.text}\r`);
@@ -2097,9 +2153,12 @@ wss.on("connection", async (ws, req) => {
 			if (delivered) {
 				pendingSupervisorReview = undefined;
 				setSessionStatus("●", `监督指令 ${command.commandId.slice(0, 8)} 已可靠写入，等待执行端会话确认`);
+			} else {
+				scheduleSupervisorDirectiveRetry(command.commandId, "执行终端暂时不可写");
 			}
 		} catch {
 			supervisor.noteDirectiveDelivery(command.commandId, false);
+			scheduleSupervisorDirectiveRetry(command.commandId, "执行终端写入暂时失败");
 		} finally {
 			supervisorDirectiveDrainRunning = false;
 		}
@@ -2500,6 +2559,8 @@ wss.on("connection", async (ws, req) => {
 
 	stopRuntimeResources = () => {
 		rateLimitRecovery.cancel();
+		if (supervisorDirectiveRetryTimer) clearTimeout(supervisorDirectiveRetryTimer);
+		supervisorDirectiveRetryTimer = undefined;
 		captureUnconfirmedShellTermination();
 		clearQueueInputClassificationReservations();
 		watch.stop();

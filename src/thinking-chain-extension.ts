@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { createLocalBashOperations, type BashOperations, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { EXECUTOR_CORE_TOOLS, injectExplicitSkills, offloadLargeToolResult, registerCapabilityGateway } from "./capability-runtime.ts";
 import { createSharedCompactionCheckpoint, markCompactionParticipant, pendingSharedCompaction } from "./context-coordination.ts";
 import { modelCompactionPolicy } from "./compaction-policy.ts";
 import { captureTaskContract, isContinuationOnly, isSupervisorDirective, loadTaskContract, normalizeUserTaskText, shouldStartNewTask, taskContractBrief, taskContractText, type TaskContract } from "./task-contract.ts";
@@ -74,6 +75,7 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 	let compactionTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastCompactionAttemptEntries = 0;
 	let modelBudgetPauseRequested = false;
+	let initializeCoreToolsOnFirstInput = false;
 	// Pi 的真实 cwd 是会话独立工作区；协调账本仍必须落在原项目，
 	// 否则服务端和监督端会读不到同一份 session-scoped 状态。
 	const projectCwd = process.env.GOAL_MODE_PI_PROJECT_CWD?.trim() || "";
@@ -104,8 +106,15 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 			/* 状态展示失败不影响执行 */
 		}
 	};
+	registerCapabilityGateway(pi, () => cwd);
+	pi.on("tool_result", (event) => offloadLargeToolResult(
+		event,
+		join(process.env.GOAL_MODE_PI_SESSION_WORKSPACE?.trim() || process.cwd(), ".goal-mode-pi-tool-results"),
+	));
 	const resolveSkillInstructions = (name: string): string | undefined => {
 		try {
+			// 兼容用户用额外 --skill 显式装载的资源；默认 --no-skills 路径则由
+			// injectExplicitSkills 直接从轻量目录按名称加载。
 			const command = pi.getCommands().find((item) => item.source === "skill" && item.name === `skill:${name}`);
 			const filePath = command?.sourceInfo.path;
 			if (!filePath) return undefined;
@@ -113,7 +122,6 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 			const body = content.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "").trim();
 			return `Skill location: ${filePath}\nReferences are relative to ${dirname(filePath)}.\n\n${body}`;
 		} catch {
-			// 宿主能力目录暂不可用时仍保留 skill 名，不影响用户当轮执行。
 			return undefined;
 		}
 	};
@@ -212,6 +220,15 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 		const sessionDir = ctx?.sessionManager?.getSessionDir?.() || "";
 		scopeId = sessionDir ? basename(sessionDir) : "";
 		currentTaskContract = loadTaskContract(cwd, scopeId);
+		// createAgentSession 会在 session_start 之后才套用默认 active tools，
+		// 因此只在全新会话的首条 input（仍早于首次 LLM 调用）完成收窄。
+		// 恢复旧会话时尊重其已持久化的动态激活状态。
+		const existingEntries = ctx?.sessionManager?.getEntries?.() ?? [];
+		const hasUserMessage = existingEntries.some((entry: unknown) => {
+			const candidate = entry as { type?: string; message?: { role?: string } };
+			return candidate.type === "message" && candidate.message?.role === "user";
+		});
+		initializeCoreToolsOnFirstInput = !hasUserMessage;
 	});
 
 	// `!bash` 不会产生 user message，但它可能长时间占用真实执行资源。
@@ -256,9 +273,16 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 	});
 
 	// 真用户输入才更新合同。监督自动回灌是控制消息，不能污染用户要求、任务树或账本目标。
-	pi.on("input", (ev: unknown) => {
-		const e = ev as { text?: string };
-		const t = (e?.text ?? "").trim();
+	pi.on("input", async (ev) => {
+		if (initializeCoreToolsOnFirstInput) {
+			initializeCoreToolsOnFirstInput = false;
+			// 所有扩展此时已经完成注册；只改变当前请求携带的 schema，
+			// getAllTools/search_capabilities 仍能看到完整能力并随时增量激活。
+			pi.setActiveTools([...EXECUTOR_CORE_TOOLS]);
+		}
+		const injected = await injectExplicitSkills(ev, cwd);
+		const inputText = injected?.action === "transform" ? injected.text : ev.text;
+		const t = inputText.trim();
 		if (!t || isSupervisorDirective(t)) return undefined;
 		modelBudgetPauseRequested = false;
 		const previousTaskId = currentTaskContract?.taskId;
@@ -287,7 +311,7 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 			currentFocus = undefined;
 			writeSnapshot({ status: "pending", task: currentTask, reason: "用户合同已更新，等待执行端按最新版要求重新确认单点和思维图。" });
 		}
-		return undefined;
+		return injected;
 	});
 
 	// Pi 只会在整个 agent run 结束后检查压缩；长工具链可能在同一 run 内从

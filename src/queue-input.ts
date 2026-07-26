@@ -26,7 +26,7 @@ export function skillNamesInQueuePrompt(prompt: string): string[] {
 	return [...new Set([...prompt.matchAll(SKILL_MENTION)].map((match) => match[2]!).filter(Boolean))];
 }
 
-async function loadSkillCatalog(cwd: string, refresh = false): Promise<Skill[]> {
+export async function loadSkillCatalog(cwd: string, refresh = false): Promise<Skill[]> {
 	const canonicalCwd = canonicalProjectCwd(cwd);
 	const cached = catalogCache.get(canonicalCwd);
 	if (!refresh && cached && Date.now() - cached.loadedAt < CATALOG_TTL_MS) return cached.skills;
@@ -60,10 +60,11 @@ function skillBody(filePath: string): string {
 		.trim();
 }
 
-async function resolveMentionedSkills(cwd: string, names: string[]): Promise<Array<Skill & { instructions: string }>> {
+export async function resolveMentionedSkills(cwd: string, names: string[], refresh = true): Promise<Array<Skill & { instructions: string }>> {
 	if (!names.length) return [];
-	// 创建时强制刷新一次：队列冻结的必须是点击创建这一刻真实安装的版本。
-	const catalog = await loadSkillCatalog(cwd, true);
+	// 队列创建默认强制刷新：冻结的必须是点击创建这一刻真实安装的版本。
+	// 运行时能力搜索可传 false，复用短 TTL 缓存，避免每次工具调用都扫描磁盘。
+	const catalog = await loadSkillCatalog(cwd, refresh);
 	const byName = new Map(catalog.map((skill) => [skill.name, skill]));
 	return names.map((name) => {
 		const skill = byName.get(name);
@@ -75,6 +76,32 @@ async function resolveMentionedSkills(cwd: string, names: string[]): Promise<Arr
 			instructions: `Skill location: ${skill.filePath}\nReferences are relative to ${dirname(skill.filePath)}.\n\n${body}`,
 		};
 	});
+}
+
+function searchTerms(query: string): string[] {
+	return [...new Set(query.toLowerCase().split(/[^a-z0-9\u3400-\u9fff]+/).filter((part) => part.length > 1))];
+}
+
+/** 只返回轻量元数据；Skill 正文直到明确激活时才进入模型上下文。 */
+export async function searchSkillCatalog(cwd: string, query: string, limit = 8): Promise<QueueSkillOption[]> {
+	const terms = searchTerms(query);
+	const catalog = await loadSkillCatalog(cwd);
+	const scored = catalog.map((skill) => {
+		const name = skill.name.toLowerCase();
+		const description = skill.description.toLowerCase();
+		let score = terms.length ? 0 : 1;
+		for (const term of terms) {
+			if (name === term) score += 20;
+			else if (name.includes(term)) score += 10;
+			if (description.includes(term)) score += 3;
+		}
+		return { skill, score };
+	}).filter((item) => item.score > 0);
+	scored.sort((left, right) => right.score - left.score || left.skill.name.localeCompare(right.skill.name));
+	return scored.slice(0, Math.max(1, Math.min(20, limit))).map(({ skill }) => ({
+		name: skill.name,
+		description: skill.description,
+	}));
 }
 
 /** 把 prompt、当前行和点名的 Skill 冻结为普通会话的完整首条消息。 */

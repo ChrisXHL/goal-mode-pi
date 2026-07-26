@@ -110,6 +110,46 @@ try {
     rmSync(interruptedWork, { recursive: true, force: true });
   }
 
+  const unchangedWork = mkdtempSync(join(tmpdir(), "gm-supervisor-unchanged-fallback-"));
+  try {
+    const unchanged = new Supervisor({ workdir: unchangedWork, testCmd: "" });
+    const unchangedUi = [];
+    unchanged.on("ui", (event) => unchangedUi.push(event));
+    unchanged.primeGoal("根据真实证据完成同一个验收目标");
+    unchanged.noteExecutorTurnSettled();
+    saveTaskLedger(unchangedWork, {
+      taskId: unchanged.state.taskId,
+      contractVersion: unchanged.state.contractVersion,
+      goal: unchanged.state.goal,
+      requirements: [{ id: "proof", description: "留下可复查证据", evidence: "" }],
+      facts: [],
+      hypotheses: [],
+      gaps: [],
+      attempts: [],
+      nextAction: "补齐可复查证据",
+    });
+    unchanged.agent = { prompt: async () => undefined };
+    await unchanged.review("第一次没有形成监督裁决");
+    await unchanged.review("第二次只是换一种说法，账本没有任何变化");
+    assert.equal(unchangedUi.filter((event) => event.kind === "drive").length, 1,
+      "相同持久化证据快照只能兜底派发一次，不能形成无限重做循环");
+    assert.equal(unchanged.pendingDirectiveCommand(), undefined,
+      "发现同证据重复时不得留下新的伪待执行命令");
+    assert.equal(unchangedUi.some((event) => event.kind === "log" && /停止重复派发相同任务/.test(event.text)), true);
+    assert.deepEqual(unchanged.currentStatus(), { phase: "idle", busy: false },
+      "没有新执行动作时应回到可核对状态，不能假装仍在执行");
+
+    const unchangedResumed = new Supervisor({ workdir: unchangedWork, testCmd: "" });
+    const resumedUi = [];
+    unchangedResumed.on("ui", (event) => resumedUi.push(event));
+    unchangedResumed.agent = { prompt: async () => undefined };
+    await unchangedResumed.review("应用重启后证据仍未变化");
+    assert.equal(resumedUi.some((event) => event.kind === "drive"), false,
+      "重复抑制指纹必须持久化，应用重启不能重新开始无限派发");
+  } finally {
+    rmSync(unchangedWork, { recursive: true, force: true });
+  }
+
   supervisor.onAgentEvent({ type: "tool_execution_start", toolName: "bash" });
   supervisor.onAgentEvent({ type: "tool_execution_end", toolName: "bash" });
   assert.equal(ui.some((event) => event.kind === "supervisor" && event.sub === "tool" && event.text === "bash"), true,
@@ -284,13 +324,23 @@ try {
     "监督指令必须使用拒写可观测的可靠 PTY 通道");
   assert.match(server, /supervisor\.noteDirectiveDelivery\(command\.commandId, delivered\)/,
     "服务端必须把真实 PTY 写入结果回报给持久化命令状态机");
+  assert.match(server, /const supervisorDirectiveBlockReason[\s\S]*?executorCompactionPending\(\)[\s\S]*?queueInputAwaitingClassification[\s\S]*?activeBashCommands\.size > 0[\s\S]*?exec\.hasTurnInFlight\(\)[\s\S]*?exec\.pendingEditorInput\(\)/,
+    "监督派发必须集中识别压缩、输入分类、命令、执行轮和编辑态屏障");
+  assert.match(server, /if \(exec\.pendingEditorInput\(\)\) \{[\s\S]*?exec\.clearControlOnlyEditorInput\(\)[\s\S]*?return "用户仍有未提交的编辑内容"/,
+    "不可见的纯控制序列必须自动清除，真实编辑文字仍应阻止监督指令覆盖");
+  assert.match(server, /const blockReason = supervisorDirectiveBlockReason\(\);[\s\S]*?scheduleSupervisorDirectiveRetry\(command\.commandId, blockReason\)/,
+    "任何瞬时派发屏障都必须安排自动重试，不能一次 return 后永久 queued");
+  assert.match(server, /if \(supervisorDirectiveRetryTimer\) return;[\s\S]*?setTimeout\(\(\) => \{[\s\S]*?drainPendingSupervisorDirective\(\);[\s\S]*?\}, 300\)/,
+    "自动重试必须复用单个有界 timer，避免重复定时器和派发风暴");
+  assert.match(server, /if \(delivered\)[\s\S]*?else \{[\s\S]*?scheduleSupervisorDirectiveRetry\(command\.commandId, "执行终端暂时不可写"\)/,
+    "PTY 拒写也必须自行重试，不能只依赖可能不再发生的 writable 事件");
   assert.match(server, /command\.status === "queued" && outcome\.newerAssistantText[\s\S]*?supervisor\.supersedeQueuedDirective\(command\.commandId\)[\s\S]*?state: "reviewing"/,
     "硬重启后必须用较新的 transcript 最终答复取代从未投递的旧命令");
   assert.match(server, /waitingDirective\?\.status === "queued"[\s\S]*?supervisor\.supersedeQueuedDirective\(waitingDirective\.commandId\)[\s\S]*?waitingDirective = undefined[\s\S]*?supervisor\.noteExecutorTurnSettled\(\)/,
     "实时 turn-end 必须先废弃未投递旧命令，再把最新结果交给监督验收");
   assert.match(server, /isSupervisorDirective\(t\)[\s\S]*?supervisorDirectiveCommandId\(t\)[\s\S]*?supervisor\.acknowledgeDirective\(commandId\)/,
     "只有 SessionWatch 读到带 ID 的真实 user message 后才能 ACK 监督指令");
-  assert.match(server, /shellClassificationTransferInProgress \|\| queueInputAwaitingClassification[\s\S]*?watch\.on\("bash-start"[\s\S]*?shellClassificationTransferInProgress = true[\s\S]*?consumePendingInputClassification\("shell"\)[\s\S]*?activeBashCommands\.set\([\s\S]*?finally[\s\S]*?shellClassificationTransferInProgress = false/,
+  assert.match(server, /supervisorDirectiveBlockReason[\s\S]*?shellClassificationTransferInProgress[\s\S]*?queueInputAwaitingClassification[\s\S]*?watch\.on\("bash-start"[\s\S]*?shellClassificationTransferInProgress = true[\s\S]*?consumePendingInputClassification\("shell"\)[\s\S]*?activeBashCommands\.set\([\s\S]*?finally[\s\S]*?shellClassificationTransferInProgress = false/,
     "bash-start 分类屏障必须在原子移交期间阻止监督投递，避免指令抢进 shell");
   assert.match(server, /reconcilePendingDirectiveFromTranscript[\s\S]*?return \{ state: "reviewing", assistantText: outcome\.assistantText \}[\s\S]*?function queueSupervisorReview/,
     "重启对账必须返回结果给统一串行调度器，不能旁路直接启动第二次 review");

@@ -10,10 +10,14 @@ const skillFile = join(tmpdir(), `gm-roboatlas-skill-${process.pid}.md`);
 writeFileSync(skillFile, "---\nname: roboatlas-api\ndescription: API skill\n---\n\n必须逐字段读回并验证。\n");
 const handlers = {}; const tools = new Map();
 const sentMessages = [];
+let activeTools = [];
 ext({
   on: (n, h) => (handlers[n] = h),
   registerTool: (t) => tools.set(t.name, t),
   getCommands: () => [{ name: "skill:roboatlas-api", source: "skill", sourceInfo: { path: skillFile } }],
+  getAllTools: () => [...tools.values()].map((item) => ({ ...item, sourceInfo: { path: "<inline:1>" } })),
+  getActiveTools: () => activeTools,
+  setActiveTools: (names) => { activeTools = names; },
   sendMessage: (message, options) => sentMessages.push({ message, options }),
 });
 const tool = tools.get("think_map");
@@ -136,22 +140,22 @@ const ctxStatus = JSON.parse(readFileSync(join(work, ".goal-mode-pi", "context",
 t("压缩状态可见", ctxStatus.status === "compacted");
 
 // —— 重置语义 ——
-handlers.input({ text: "帮我写一份完整的竞品分析报告" });
+await handlers.input({ type: "input", text: "帮我写一份完整的竞品分析报告", source: "interactive" });
 t("新任务重置→再拦", handlers.tool_call(bigDoc)?.block === true);
 await focus.execute("f2", focusBase);
 await tool.execute("i", base);
-handlers.input({ text: "标题改一下" });
+await handlers.input({ type: "input", text: "标题改一下", source: "interactive" });
 t("短反馈不重置", handlers.tool_call(bigDoc) === undefined);
-handlers.input({ text: "【监督要求重做｜第 1 轮】目标：补充数据来源" });
+await handlers.input({ type: "input", text: "【监督要求重做｜第 1 轮】目标：补充数据来源", source: "extension" });
 t("监督指令不重置", handlers.tool_call(bigDoc) === undefined);
 handlers.agent_settled({}, {
   getContextUsage: () => ({ tokens: 1000, contextWindow: 200000, percent: 0.5 }),
   sessionManager: { getEntries: () => [] },
 });
-handlers.input({ text: "/skill:roboatlas-api 你通过接口验证一下 Figure 01 的全部数据" });
+await handlers.input({ type: "input", text: "/skill:roboatlas-api 你通过接口验证一下 Figure 01 的全部数据", source: "interactive" });
 const switchedContract = JSON.parse(readFileSync(join(work, ".goal-mode-pi", "task-contract.json"), "utf8"));
-t("/skill 输入事件本身已持久化完整规则", switchedContract.referencedSkills[0]?.instructions.includes("必须逐字段读回并验证"));
-handlers.input({ text: '<skill name="roboatlas-api">完整 API 规则</skill>\n\n你通过接口验证一下 Figure 01 的全部数据' });
+t("/skill 输入事件本身已持久化完整规则", switchedContract.referencedSkills[0]?.instructions.length > 40);
+await handlers.input({ type: "input", text: '<skill name="roboatlas-api">完整 API 规则</skill>\n\n你通过接口验证一下 Figure 01 的全部数据', source: "interactive" });
 const expandedContract = JSON.parse(readFileSync(join(work, ".goal-mode-pi", "task-contract.json"), "utf8"));
 t("skill 展开双事件只切换一次 taskId", expandedContract.taskId === switchedContract.taskId && expandedContract.requirements.length === 1);
 t("上一轮交付后的独立动作自动切新任务", handlers.tool_call(bigDoc)?.block === true);

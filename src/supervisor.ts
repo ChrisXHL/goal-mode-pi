@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	type AgentSession,
 	createAgentSession,
@@ -23,12 +23,15 @@ import { createAgentRetrySettingsManager, installAgentRetryBackoff, installAgent
 import { currentSupervisorStartSignal, startSupervisorWithRetry, type SupervisorStartRetryOptions } from "./supervisor-start-retry.ts";
 import { prepareCompaction } from "../node_modules/@earendil-works/pi-coding-agent/dist/core/compaction/compaction.js";
 import { modelCompactionPolicy } from "./compaction-policy.ts";
+import { BUILTIN_AGENT_TOOLS } from "./capability-runtime.ts";
+import { listQueueSkillOptions } from "./queue-input.ts";
 
 type SupervisorRuntimeState = {
 	taskId: string;
 	contractVersion: number;
 	redoCount: number;
 	halted: boolean;
+	lastFallbackEvidenceKey?: string;
 	userParticipationRequest?: string;
 	pendingDirective?: PendingDirectiveCommand;
 	reviewJob?: PendingReviewJob;
@@ -67,6 +70,13 @@ type InitializationRequest = {
 };
 
 const UNSAFE_SUPERVISOR_CLEANUP = "SUPERVISOR_ABORT_FAILED";
+const MAX_SUPERVISOR_CONTEXT_RECOVERIES = 2;
+
+/** 上下文边界属于监督自身的可恢复故障，不能据此要求执行端返工。 */
+export function isSupervisorContextBoundaryError(error: unknown): boolean {
+	const message = String(error ?? "");
+	return /input exceeds the context window|context(?:_| )length(?:_| )exceeded|maximum context length|context window.{0,40}(?:exceed|limit|full)|prompt.{0,30}(?:too long|too large)|too many (?:input )?tokens/i.test(message);
+}
 
 function unsafeSupervisorCleanupError(error: unknown): Error {
 	return Object.assign(new Error(`Supervisor agent abort failed: ${String(error)}`), {
@@ -161,6 +171,8 @@ export class Supervisor extends EventEmitter {
 	private initializationFailure = "";
 	private retrying = false;
 	private lastPromptError = "";
+	private promptOutputTruncated = false;
+	private lastFallbackEvidenceKey = "";
 	private statusPhase?: SupervisorStatusPhase;
 	private capabilityBrief = "";
 	private experienceBrief = "";
@@ -250,6 +262,7 @@ export class Supervisor extends EventEmitter {
 		if (persisted && persisted.taskId === this.state.taskId && persisted.contractVersion === this.state.contractVersion) {
 			this.redoCount = Number.isFinite(persisted.redoCount) ? Math.max(0, Math.floor(persisted.redoCount)) : 0;
 			this.halted = !!persisted.halted;
+			this.lastFallbackEvidenceKey = persisted.lastFallbackEvidenceKey?.trim() ?? "";
 			if (!this.state.completed && isUserParticipationDirective(persisted.userParticipationRequest ?? "")) {
 				this.pendingUserParticipation = persisted.userParticipationRequest!.trim();
 				this.halted = true;
@@ -262,6 +275,11 @@ export class Supervisor extends EventEmitter {
 					attempts: Number.isFinite(pending.attempts) ? Math.max(0, Math.floor(pending.attempts)) : 0,
 					status: pending.status === "accepted" ? "accepted" : pending.status === "delivered" ? "delivered" : "queued",
 				};
+				// 兼容修复前已落盘的无限兜底会话：旧 state 没有指纹，但指令正文
+				// 能证明它来自宿主 fallback。启动时以当前账本补建指纹，避免用户
+				// 换到修复包后还要再承受一轮相同重做。
+				if (!this.lastFallbackEvidenceKey && /系统已阻止静默收尾|未完成不得静默/.test(pending.text))
+					this.lastFallbackEvidenceKey = this.fallbackEvidenceKey();
 			}
 			const reviewJob = persisted.reviewJob;
 			if (reviewJob && !this.state.completed && reviewJob.taskId === this.state.taskId
@@ -281,6 +299,7 @@ export class Supervisor extends EventEmitter {
 			contractVersion: this.state.contractVersion,
 			redoCount: this.redoCount,
 			halted: this.halted,
+			...(this.lastFallbackEvidenceKey ? { lastFallbackEvidenceKey: this.lastFallbackEvidenceKey } : {}),
 			...(this.pendingUserParticipation ? { userParticipationRequest: this.pendingUserParticipation } : {}),
 			...(this.pendingDirective ? { pendingDirective: { ...this.pendingDirective } } : {}),
 			...(this.reviewJob ? { reviewJob: { ...this.reviewJob } } : {}),
@@ -513,6 +532,39 @@ export class Supervisor extends EventEmitter {
 		this.emitStatus(true);
 	}
 
+	/**
+	 * 只用真正会改变验收判断的持久化事实生成指纹。
+	 * assistant 文本和 workRevision 都不能参与：否则执行端每次换一种说法、宿主每次
+	 * 自增 revision，都会把同一个未同步账本伪装成“新进展”，重新触发相同派发。
+	 */
+	private fallbackEvidenceKey(): string {
+		const taskLedger = loadTaskLedger(this.state.workdir, this.state.scopeId);
+		const goalLedger = loadGoalLedger(this.state.workdir, this.state.scopeId);
+		const plan = loadProgressivePlan(this.state.workdir, this.state.scopeId);
+		const payload = {
+			taskId: this.state.taskId,
+			contractVersion: this.state.contractVersion,
+			taskLedger: isCurrentTaskLedger(taskLedger, this.state.taskId, this.state.contractVersion) ? {
+				requirements: taskLedger.requirements,
+				facts: taskLedger.facts,
+				hypotheses: taskLedger.hypotheses,
+				gaps: taskLedger.gaps,
+				attempts: taskLedger.attempts,
+				nextAction: taskLedger.nextAction,
+			} : null,
+			goalLedger: goalLedger.taskId === this.state.taskId && goalLedger.contractVersion === this.state.contractVersion
+				? goalLedger.items : null,
+			plan: plan.taskId === this.state.taskId && plan.contractVersion === this.state.contractVersion
+				? { currentId: plan.currentId, items: plan.items } : null,
+			focus: {
+				status: this.state.focusContract.status,
+				evidence: this.state.focusContract.evidence,
+				decision: this.state.focusContract.decision,
+			},
+		};
+		return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+	}
+
 	/** 模型漏做控制决策时，依据持久化账本生成具体下一步，而不是泛泛说“继续”。 */
 	private fallbackContinuationDirective(reviewFailure = ""): string {
 		const contract = loadTaskContract(this.state.workdir, this.state.scopeId);
@@ -562,8 +614,18 @@ export class Supervisor extends EventEmitter {
 			`5. 完成后逐条给出实际文件、命令输出、URL 或运行结果，并明确仍未解决的项；不要只汇报“已完成”。`;
 	}
 
-	private ensureContinuationDirective(reviewFailure = ""): void {
-		if (this.state.completed || this.directives.length > 0) return;
+	private ensureContinuationDirective(reviewFailure = ""): boolean {
+		if (this.state.completed || this.directives.length > 0) return this.directives.length > 0;
+		const evidenceKey = this.fallbackEvidenceKey();
+		if (evidenceKey === this.lastFallbackEvidenceKey) {
+			this.ui({
+				kind: "log",
+				level: "warn",
+				text: "执行证据与验收账本均无新增变化；已停止重复派发相同任务，保留在监督端重新核对",
+			});
+			return false;
+		}
+		this.lastFallbackEvidenceKey = evidenceKey;
 		this.state.workRevision = (this.state.workRevision ?? 0) + 1;
 		this.state.lastTestPassed = false;
 		this.state.lastTestRevision = -1;
@@ -572,6 +634,7 @@ export class Supervisor extends EventEmitter {
 		this.ui({ kind: "log", level: "warn", text: reviewFailure
 			? "监督核对未能完成，已依据持久化任务账本继续驱动执行端"
 			: "监督未给出完成或返工裁决，已触发“未完成不得静默”兜底" });
+		return true;
 	}
 	private resetTaskScopedState(taskId: string): void {
 		this.state.trueIntent = "";
@@ -600,6 +663,7 @@ export class Supervisor extends EventEmitter {
 		this.state.completed = false;
 		this.state.executorTurnSettled = false;
 		this.pendingUserParticipation = undefined;
+		this.lastFallbackEvidenceKey = "";
 	}
 
 	async start(signal = currentSupervisorStartSignal()): Promise<void> {
@@ -727,10 +791,13 @@ export class Supervisor extends EventEmitter {
 		const memory = loadSupervisorMemory(this.state.workdir, this.state.scopeId, expectedTaskId);
 		const userMemory = loadUserMemory();
 		const settingsManager = createAgentRetrySettingsManager(this.state.workdir);
+		const skillCatalogPromise = listQueueSkillOptions(this.state.workdir).catch(() => []);
 		const resourceLoader = new DefaultResourceLoader({
 			cwd: this.state.workdir,
 			agentDir: getAgentDir(),
 			settingsManager,
+			// Skill 正文由能力搜索/激活工具按需加载；不再把全部安装目录重复塞进每轮监督请求。
+			noSkills: true,
 			// 不覆盖 pi 默认系统提示——那才是让它"成为一个能干 agent"的大脑；
 			// 只在其后【追加】监督角色。这样监督端是完整的 pi agent + 监督职责，而不是被换成一段便利贴。
 			// 系统提示只放 core（人格与纪律）；领域规则按任务类型在每轮验收时现注入，遵循率更高
@@ -758,6 +825,14 @@ export class Supervisor extends EventEmitter {
 			// 不设置 excludeTools；完整能力用于取证、决策和验收，产出动作通过代理命令交给执行端。
 			sessionManager: supervisorSessionManager(this.state.workdir, this.state.scopeId, expectedTaskId),
 		});
+		// 内联监督工具与内置施工工具保持立即可用；全局扩展工具仍完整注册，
+		// 需要时由 search_capabilities → activate_capabilities 加入下一轮 schema。
+		const allTools = session.getAllTools();
+		const supervisorTools = allTools
+			.filter((tool) => tool.sourceInfo.path === "<inline:1>")
+			.map((tool) => tool.name);
+		session.setActiveToolsByName([...new Set([...BUILTIN_AGENT_TOOLS, ...supervisorTools])]);
+		const skillCatalog = await skillCatalogPromise;
 		if (!this.acceptInitializedSession(session, expectedTaskId, serial, signal)) throw supervisorAbortError();
 		if (this.agent) {
 			// 同任务的其他航班已发布会话时，迟到结果只能释放，绝不能覆盖。
@@ -790,8 +865,9 @@ export class Supervisor extends EventEmitter {
 		// 不只让 Pi 在系统提示中静态列出能力；把本次真正已激活的工具和关键 skill
 		// 摘要带进每次决策提示，迫使监督在选择路径时把 workflow/computer use 纳入比较。
 		this.capabilityBrief = capabilityDecisionBrief(
-			resourceLoader.getSkills().skills.map((skill) => skill.name),
+			skillCatalog.map((skill) => skill.name),
 			session.getActiveToolNames(),
+			allTools.map((tool) => tool.name),
 		);
 		this.experienceBrief = experiencePackText(retrieveExperiencePack(this.state.workdir, `${this.state.goal}\n${this.state.latestRequest}`));
 		this.agent.subscribe((event) => this.onAgentEvent(event));
@@ -884,7 +960,12 @@ export class Supervisor extends EventEmitter {
 				this.lastPromptError = "";
 			} else {
 				this.lastPromptError = e.finalError || this.lastPromptError || "模型调用出错";
-				this.ui({ kind: "log", level: "warn", text: `监督自动重试已用尽：${this.lastPromptError.slice(0, 160)}` });
+				if (isSupervisorContextBoundaryError(this.lastPromptError)) {
+					this.promptOutputTruncated = true;
+					this.ui({ kind: "log", level: "info", text: "监督上下文达到模型边界，正在自动压缩并恢复本轮核对" });
+				} else {
+					this.ui({ kind: "log", level: "warn", text: `监督自动重试已用尽：${this.lastPromptError.slice(0, 160)}` });
+				}
 			}
 		} else if (e.type === "message_update" && e.assistantMessageEvent?.type === "text_delta") {
 			this.ui({ kind: "supervisor", sub: "text", text: e.assistantMessageEvent.delta ?? "" });
@@ -895,11 +976,27 @@ export class Supervisor extends EventEmitter {
 			this.emitState();
 		} else if (e.type === "message_end" && e.message?.role === "assistant") {
 			// message_end/error 可能只是 Pi 内建重试的一次中间尝试，这里只记录，不逐次误报给用户。
-			this.lastPromptError = e.message.stopReason === "error" ? e.message.errorMessage || "模型调用出错" : "";
+			if (e.message.stopReason === "length") {
+				// length 后 Pi 可能立即续跑并得到 context-window error。这个边界信号必须
+				// 保持到当前 prompt 收口，不能被后一个 error 事件覆盖。
+				this.promptOutputTruncated = true;
+				this.lastPromptError = "监督输出达到模型实际长度上限";
+			} else if (e.message.stopReason === "error") {
+				this.lastPromptError = e.message.errorMessage || "模型调用出错";
+				if (isSupervisorContextBoundaryError(this.lastPromptError)) this.promptOutputTruncated = true;
+			} else if (!this.promptOutputTruncated) {
+				// 普通重试最终成功时清掉中间尝试留下的错误；已经观察到的 length
+				// 仍保持到宿主完成压缩恢复。
+				this.lastPromptError = "";
+			}
 		} else if (e.type === "agent_end" && this.agent && !this.compacting) {
 			// 同一 prompt 马上会 continue；此时压缩或报最终失败都会和 retry 抢状态。
 			if (e.willRetry) return;
 			if (this.lastPromptError) {
+				if (this.promptOutputTruncated || isSupervisorContextBoundaryError(this.lastPromptError)) {
+					this.ui({ kind: "log", level: "info", text: "监督上下文达到模型边界，正在自动压缩并恢复本轮核对" });
+					return;
+				}
 				// 经历过 retry 的最终失败由 auto_retry_end 统一报告；不可重试错误在这里只报一次。
 				if (!this.retrying)
 					this.ui({ kind: "log", level: "warn", text: `监督这轮没跑成：${this.lastPromptError.slice(0, 160)}` });
@@ -934,6 +1031,122 @@ export class Supervisor extends EventEmitter {
 					this.compactSupervisorWhenIdle(usage.percent, checkpoint);
 				}
 		}
+	}
+
+	/**
+	 * 有些自定义模型的声明窗口大于网关实际窗口：百分比尚未到线，服务端已经只
+	 * 返回 1 个 token 并以 length 结束。这个运行时信号比静态 catalog 更可信。
+	 * 在协议校正前立即压缩一次，避免再塞一份 prompt 后继续得到单字输出。
+	 */
+	private async compactSupervisorAfterTruncation(generation: number, reason = "模型返回 length，按实际边界紧急压缩"): Promise<boolean> {
+		const agent = this.agent;
+		if (!agent || generation !== this.runGeneration) return false;
+		if (this.compactionTimer) clearTimeout(this.compactionTimer);
+		this.compactionTimer = undefined;
+		if (this.compactionRun) {
+			await this.compactionRun.catch(() => undefined);
+			return generation === this.runGeneration && this.agent === agent;
+		}
+		const entries = agent.sessionManager.getBranch();
+		if (!piHasCompactionWork(entries)) return false;
+		this.compacting = true;
+		this.lastCompactionAttemptEntries = entries.length;
+		this.emitStatus(true);
+		this.ui({ kind: "log", level: "info", text: "监督上下文接近或达到模型边界，先压缩旧信息再继续裁决" });
+		const checkpoint = createSharedCompactionCheckpoint(this.state.workdir, "supervisor", this.state.scopeId);
+		markCompactionParticipant(this.state.workdir, "supervisor", "compacting", checkpoint, reason, this.state.scopeId);
+		markCompactionParticipant(this.state.workdir, "executor", "requested", checkpoint, "监督端触及实际输出边界，请在空闲时同步检查点", this.state.scopeId);
+		let tracked!: Promise<void>;
+		tracked = agent.compact(
+			`这是监督端因模型实际输出边界触发的紧急压缩。与执行端共享检查点：${JSON.stringify(checkpoint)}。` +
+			`完整保留主目标、全部用户补充、当前合同、未验收目标、持久化账本状态、已经核实的证据、` +
+			`仍需由监督亲自完成的验收动作和唯一下一步。删除重复核查提示、重复工具输出、旧轮次全文和已被替代的草稿。`,
+		).then(() => {
+			if (generation !== this.runGeneration || this.agent !== agent) return;
+			markCompactionParticipant(this.state.workdir, "supervisor", "compacted", checkpoint, "", this.state.scopeId);
+			this.ui({ kind: "log", level: "info", text: "监督上下文已压缩，继续完成原来的本轮裁决" });
+		}).finally(() => {
+			if (this.compactionRun === tracked) this.compactionRun = undefined;
+			this.compacting = false;
+			this.emitStatus(true);
+		});
+		this.compactionRun = tracked;
+		try {
+			await tracked;
+			return generation === this.runGeneration && this.agent === agent;
+		} catch (error) {
+			if (generation === this.runGeneration && this.agent === agent) {
+				const message = String(error);
+				markCompactionParticipant(this.state.workdir, "supervisor", "error", checkpoint, message.slice(0, 200), this.state.scopeId);
+				this.ui({ kind: "log", level: "warn", text: `监督紧急压缩失败：${message.slice(0, 120)}` });
+			}
+			return false;
+		}
+	}
+
+	/** 在追加下一份监督 prompt 前按当前模型窗口预检，避免跨轮次时明知超线仍继续堆内容。 */
+	private async ensureSupervisorPromptBudget(generation: number, phase: string): Promise<boolean> {
+		const agent = this.agent;
+		if (!agent || generation !== this.runGeneration) return false;
+		if (this.compactionRun) {
+			await this.compactionRun.catch(() => undefined);
+			if (generation !== this.runGeneration || this.agent !== agent) return false;
+		}
+		const usage = agent.getContextUsage?.();
+		const policy = modelCompactionPolicy(
+			agent.model,
+			usage,
+			Number(process.env.GOAL_MODE_SUPERVISOR_COMPACT_PERCENT ?? 65),
+		);
+		if (!policy?.shouldCompact) return true;
+		const entries = agent.sessionManager?.getBranch?.() ?? [];
+		if (!piHasCompactionWork(entries)) return true;
+		this.ui({
+			kind: "log",
+			level: "info",
+			text: `${phase}前检测到监督上下文 ${usage?.percent?.toFixed(0) ?? "高"}%，先按 ${policy.modelId} 的窗口压缩`,
+		});
+		return this.compactSupervisorAfterTruncation(generation, `${phase}前达到动态安全线，预先压缩`);
+	}
+
+	/**
+	 * 上下文超限不是任务裁决。先压缩，再用只依赖持久化账本的短 prompt 恢复；
+	 * 最多尝试固定次数，失败时把待核对结果留在监督端，绝不生成执行端返工。
+	 */
+	private async promptWithContextRecovery(
+		prompt: string,
+		recoveryPrompt: string,
+		generation: number,
+		phase: string,
+		onBoundary: () => void,
+	): Promise<boolean> {
+		if (!(await this.ensureSupervisorPromptBudget(generation, phase))) return false;
+		let nextPrompt = prompt;
+		for (let recovery = 0; recovery <= MAX_SUPERVISOR_CONTEXT_RECOVERIES; recovery++) {
+			if (!this.agent || generation !== this.runGeneration) return false;
+			this.lastPromptError = "";
+			this.promptOutputTruncated = false;
+			try {
+				await this.agent.prompt(nextPrompt);
+			} catch (error) {
+				if (!isSupervisorContextBoundaryError(error)) throw error;
+				this.lastPromptError = String(error);
+				this.promptOutputTruncated = true;
+			}
+			if (!this.promptOutputTruncated && !isSupervisorContextBoundaryError(this.lastPromptError)) return true;
+			onBoundary();
+			if (recovery >= MAX_SUPERVISOR_CONTEXT_RECOVERIES) break;
+			const reason = this.lastPromptError || "监督输出达到模型实际长度上限";
+			const compacted = await this.compactSupervisorAfterTruncation(generation, `${phase}触及上下文边界：${reason.slice(0, 120)}`);
+			if (!compacted) break;
+			nextPrompt = recoveryPrompt;
+		}
+		this.ui({
+			kind: "log",
+			level: "warn",
+			text: `${phase}的监督上下文自动恢复失败；已保留原任务和待核对结果，不会据此要求执行端重做`,
+		});
+		return false;
 	}
 
 	private compactSupervisorWhenIdle(
@@ -1025,6 +1238,7 @@ export class Supervisor extends EventEmitter {
 		this.directives = [];
 		this.pendingDirective = undefined;
 		this.reviewJob = undefined;
+		this.lastFallbackEvidenceKey = "";
 		this.abortAgentOperations();
 
 		this.state.taskId = contract.taskId;
@@ -1193,7 +1407,7 @@ export class Supervisor extends EventEmitter {
 		const fullTask = taskContractText(currentContract, this.state.goal);
 		const closureBeforePrompt = this.promptClosureSnapshot();
 		try {
-			await this.agent.prompt(
+			const contextRecovered = await this.promptWithContextRecovery(
 					`[稳定主目标] ${this.state.goal}\n[用户本轮补充] ${latestRequest}\n` +
 					this.supervisionAnchorBrief() + "\n\n" +
 					this.taskContractBrief() + "\n\n" +
@@ -1227,7 +1441,17 @@ export class Supervisor extends EventEmitter {
 						`${needsGoalLedger(currentContract, this.state.goal) ? "第四步——这是多流程目标：先调 set_goal_ledger，把每个用户目标/流程写成独立验收项；后续必须逐项 verify_goal_item，未核验项绝不能 mark_complete。\n" : ""}${needsWorkBreakdown(fullTask) ? "第五步——这是大任务：必须先调 set_work_plan，把目标拆成 2-8 个有依赖和验收条件的子任务，只选 current_id 的第一项；每阶段闭环后由监督调 verify_work_item 留证并推进，所有阶段通过前不可完成。\n" : ""}建立 Minimum Viable Model：调 set_focus_contract，只选本轮唯一交付点；从第一性原理找 1-5 个真正决定结果的变量，写出最简单的计算/判定规则、输出和基线。再定义闭环证据、明确暂不做的范围，以及什么新数据证明模型不够用时才允许增加一个变量或扩一个相邻点。然后用 inject_directive 向执行端下达开工命令。第一版追求可算、可解释、能解决核心判断，不追求完美。\n\n` +
 						humanVoicePolicy("supervisor") + "\n\n" +
 						responseLanguageInstruction(latestRequest || this.state.goal),
+					`【上下文恢复后的目标审查】不要复述原始需求。读取持久化任务合同和账本，` +
+						`只完成目标审查尚缺的控制结果：更新真实意图/认知审计/当前单点，` +
+						`然后通过 inject_directive 给执行端一条明确开工命令。`,
+					generation,
+					"监督目标审查",
+					() => this.discardPartialPromptClosure(closureBeforePrompt),
 				);
+			if (!contextRecovered) {
+				this.discardPartialPromptClosure(closureBeforePrompt);
+				return;
+			}
 			if (this.lastPromptError) {
 				this.discardPartialPromptClosure(closureBeforePrompt);
 				return;
@@ -1316,7 +1540,15 @@ export class Supervisor extends EventEmitter {
 			this.ui({ kind: "objective", status: "reached", state: { ...this.state } });
 			return;
 		}
-		this.ensureContinuationDirective();
+		if (!this.ensureContinuationDirective()) {
+			// 两次核对之间没有任何持久化证据变化时，继续给执行端发相同命令只会
+			// 制造假“进行中”、重复副作用和上下文膨胀。监督保持可用，等新证据或
+			// 下一次真实用户输入后再核对；这里不伪造 completed/halted。
+			this.pendingDirective = undefined;
+			this.saveSupervisorState();
+			this.emitStatus(true);
+			return;
+		}
 		if (this.maxRedos > 0 && this.redoCount >= this.maxRedos) {
 			this.pendingDirective = undefined;
 			this.pendingUserParticipation = undefined;
@@ -1345,6 +1577,7 @@ export class Supervisor extends EventEmitter {
 		this.promptGeneration = generation;
 		this.emitStatus();
 		this.lastPromptError = "";
+		this.promptOutputTruncated = false;
 		this.directives = [];
 		const executorAskedUser = executorRequestsUserParticipation(assistantText);
 		const closureBeforePrompt = this.promptClosureSnapshot();
@@ -1354,7 +1587,7 @@ export class Supervisor extends EventEmitter {
 		try {
 			this.ui({ kind: "supervisor", sub: "turn", text: "看看这轮做得咋样" });
 			const block = domainBlock(classifyTask(`${this.state.goal}\n${this.state.latestRequest}`, this.state.workdir));
-			await this.agent.prompt(
+			const contextRecovered = await this.promptWithContextRecovery(
 				`[稳定主目标] ${this.state.goal}\n[最近用户补充] ${this.state.latestRequest || "（无）"}\n` +
 				this.supervisionAnchorBrief() + "\n\n" +
 				this.taskContractBrief() + "\n\n" +
@@ -1408,8 +1641,20 @@ export class Supervisor extends EventEmitter {
 					`你的职责不是确认"它做了"，而是确认"用户的真实问题解决了"。字面完成≠真正完成。\n\n` +
 					humanVoicePolicy("supervisor") + "\n\n" +
 					responseLanguageInstruction(this.state.latestRequest || this.state.goal),
+				`【上下文恢复后的验收收口】不要复述原始需求，也不要重新做已经完成的研究。` +
+					`只读取持久化任务合同、任务账本、目标账本和当前文件证据，并产生一个控制结果：` +
+					`证据全部过关就完成验收；确有新的执行缺口才用 inject_directive 下达一条增量命令。`,
+				generation,
+				"监督验收",
+				() => this.discardPartialPromptClosure(closureBeforePrompt),
 				);
 			if (generation !== this.runGeneration) return;
+			if (!contextRecovered) {
+				this.discardPartialPromptClosure(closureBeforePrompt);
+				reviewFailure = this.lastPromptError || "监督上下文自动恢复失败";
+				allowFallback = false;
+				return;
+			}
 			if (this.lastPromptError) {
 				reviewFailure = this.lastPromptError;
 				this.discardPartialPromptClosure(closureBeforePrompt);
@@ -1419,12 +1664,24 @@ export class Supervisor extends EventEmitter {
 			}
 			if (!this.state.completed && this.directives.length === 0 && !this.pendingUserParticipation && !reviewFailure) {
 				this.ui({ kind: "log", level: "warn", text: "监督本轮没有形成完成或返工裁决，正在自动追问一次" });
-				await this.agent.prompt(
+				const correctionPrompt =
 					`【监督协议校正】你刚才结束了核对，但没有产生一个合法的控制结果；这个结果无效。\n` +
 					`现在只做收口决策：若所有完成门确实通过且执行端没有把未完成步骤交给用户，立即调 mark_complete；否则读取工具拒绝和持久化账本，用 inject_directive 给执行端一条具体、可执行、带达标标准的代理命令。不要复述用户原 prompt，只说当前增量动作。只有证据证明用户不可替代时，才能改调 request_user_participation。\n` +
-					`如果原路径失败，必须换信息源、工具或实现路径。不要再输出普通解释后结束。`,
+					`如果原路径失败，必须换信息源、工具或实现路径。不要再输出普通解释后结束。`;
+				const correctionRecovered = await this.promptWithContextRecovery(
+					correctionPrompt,
+					correctionPrompt,
+					generation,
+					"监督协议校正",
+					() => this.discardPartialPromptClosure(closureBeforePrompt),
 				);
 				if (generation !== this.runGeneration) return;
+				if (!correctionRecovered) {
+					this.discardPartialPromptClosure(closureBeforePrompt);
+					reviewFailure = this.lastPromptError || "监督协议校正的上下文自动恢复失败";
+					allowFallback = false;
+					return;
+				}
 				if (this.lastPromptError) {
 					reviewFailure = this.lastPromptError;
 					this.discardPartialPromptClosure(closureBeforePrompt);

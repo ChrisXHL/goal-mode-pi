@@ -12,6 +12,9 @@ const builder = readFileSync(join(root, "src/queue-builder.ts"), "utf8");
 const queueCoordinator = readFileSync(join(root, "src/queue-coordinator.ts"), "utf8");
 const sessionLauncher = readFileSync(join(root, "src/session-launcher.ts"), "utf8");
 const thinkingChain = readFileSync(join(root, "src/thinking-chain-extension.ts"), "utf8");
+const ptyExec = readFileSync(join(root, "src/pty-exec.ts"), "utf8");
+const supervisor = readFileSync(join(root, "src/supervisor.ts"), "utf8");
+const capabilityRuntime = readFileSync(join(root, "src/capability-runtime.ts"), "utf8");
 const orchestrator = readFileSync(join(root, "src/orchestrator.ts"), "utf8");
 const interruptedHandoff = readFileSync(join(root, "src/interrupted-run-handoff.ts"), "utf8");
 
@@ -42,6 +45,14 @@ assert.match(interruptedHandoff, /ttlMs \?\? 5 \* 60_000/, "断线状态 TTL 必
 assert.doesNotMatch(orchestrator, /"--no-extensions"/, "旧 CLI 也不能关闭 Skill 和 extension");
 assert.doesNotMatch(orchestrator, /excludeTools:\s*\["edit",\s*"write"\]/,
   "监督端是完整代理人，旧 CLI 也不能按角色禁用 edit/write");
+assert.match(ptyExec, /"--no-skills"/, "普通执行会话必须停止全量注入 Skill 正文");
+assert.doesNotMatch(ptyExec, /"--tools"/, "CLI allowlist 会让未列工具无法注册，执行端不能用它冒充按需激活");
+assert.match(thinkingChain, /initializeCoreToolsOnFirstInput[\s\S]*?pi\.setActiveTools\(\[\.\.\.EXECUTOR_CORE_TOOLS\]\)/, "执行端必须在全部扩展注册后、首次模型调用前收窄当前 schema");
+assert.match(supervisor, /noSkills:\s*true/, "监督端必须停止全量注入 Skill 正文");
+assert.match(supervisor, /session\.setActiveToolsByName/, "监督端必须只把当前工具 schema 注入请求");
+assert.match(capabilityRuntime, /pi\.getAllTools\(\)/, "动态激活前必须能看到完整工具注册表");
+assert.match(capabilityRuntime, /pi\.setActiveTools\(nextTools\)/, "需要的工具必须能在运行时恢复为活跃");
+assert.match(capabilityRuntime, /resolveMentionedSkills/, "明确点名的 Skill 必须仍能加载完整正文");
 
 const work = mkdtempSync(join(tmpdir(), "gm-memory-full-"));
 const memoryPath = sessionMemoryFile(work, "thread-a");
