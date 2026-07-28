@@ -9,6 +9,7 @@ const {
   createSupervisorExtension,
   directiveDelegatesToUser,
   executorRequestsUserParticipation,
+  taskDelegatesDataMutationApproval,
 } = await import(join(root, "src/supervisor-extension.ts"));
 const { loadState } = await import(join(root, "src/state.ts"));
 
@@ -113,6 +114,16 @@ for (const message of [
   "Could you log in and approve it?",
 ]) t(`检出执行端向真用户求助：${message}`, executorRequestsUserParticipation(message));
 
+t("识别用户已委托条件新增与数据库写入", taskDelegatesDataMutationApproval(
+  "如果官方确认有多个具体型号，就保留正确父级并分别新增型号；最后通过接口写入数据库，全程我不参与。",
+));
+t("只读查询不构成写入委托", !taskDelegatesDataMutationApproval(
+  "查询 PM01 的所有空字段，整理成预览，全程我不参与。",
+));
+t("删除即使声明不参与也不由普通写入委托代判", !taskDelegatesDataMutationApproval(
+  "删除数据库里的全部旧型号，全程我不参与，直接执行。",
+));
+
 const userWork = mkdtempSync(join(tmpdir(), "gm-user-gate-"));
 const userState = loadState({ goal: "在管理后台核验并修正配置", workdir: userWork, testCmd: "" });
 const userTools = new Map();
@@ -179,7 +190,31 @@ const acceptedRequest = txt(await requestUser.execute("u12", baseUserRequest));
 t("只有合法最小动作可进入用户参与门", acceptedRequest.includes("已确认") && participationRequests.length === 1 && ordinarySuggestions.length === 0);
 t("同一监督轮不得重复发请求", txt(await requestUser.execute("u13", baseUserRequest)).startsWith("拒绝") && participationRequests.length === 1);
 
+const delegatedWork = mkdtempSync(join(tmpdir(), "gm-delegated-write-"));
+const delegatedGoal = "如果官方确认有多个具体型号，就保留正确父级并分别新增型号；最后通过接口写入数据库，全程我不参与。";
+const delegatedState = loadState({ goal: delegatedGoal, workdir: delegatedWork, testCmd: "" });
+const delegatedTools = new Map();
+const delegatedRequests = [];
+createSupervisorExtension(
+  delegatedState,
+  () => {},
+  () => true,
+  (message) => (delegatedRequests.push(message), true),
+)({ registerTool: (tool) => delegatedTools.set(tool.name, tool) });
+const delegatedResult = txt(await delegatedTools.get("request_user_participation").execute("d1", {
+  category: "external_authority",
+  requirement_id: "write-models",
+  capabilities_checked: ["已核对实时 schema 和产品型号 payload"],
+  blocker: "新增两个型号需要再次取得用户写入确认",
+  evidence: "将执行两次 POST 创建 PM01 Commercial 与 PM01 Education",
+  why_user_is_irreplaceable: "写入 Skill 要求最终用户再次授权新增记录",
+  exact_request: "请确认写入两个 PM01 型号",
+  resume_after: "执行两次 POST 并完成管理端和公开端回读",
+}));
+t("任务内明确委托的新增写入不得暂停找用户", delegatedResult.includes("原任务授权范围内构成自然语言确认") && delegatedRequests.length === 0);
+
 rmSync(work, { recursive: true, force: true });
 rmSync(userWork, { recursive: true, force: true });
+rmSync(delegatedWork, { recursive: true, force: true });
 console.log(bad ? `❌ ${bad} 项失败` : `✅ 认知审计事实门：全部 ${ok} 项通过`);
 process.exit(bad ? 1 : 0);

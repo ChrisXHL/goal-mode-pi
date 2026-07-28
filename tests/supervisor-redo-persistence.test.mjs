@@ -3,15 +3,18 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Supervisor } from "../src/supervisor.ts";
+import {
+  MAX_AUTOMATED_REDO_SAFETY_LIMIT,
+  MAX_UNCHANGED_ACCEPTANCE_ROUNDS,
+  Supervisor,
+} from "../src/supervisor.ts";
 
 function preparedSupervisor(maxRedos) {
   const work = mkdtempSync(join(tmpdir(), "gm-supervisor-redo-"));
   const supervisor = new Supervisor({ workdir: work, testCmd: "", maxRedos });
   const events = [];
   supervisor.on("ui", (event) => events.push(event));
-  supervisor.state.goal = "持续修正直到真正达到验收标准";
-  supervisor.active = true;
+  supervisor.onUserTask("持续修正直到真正达到验收标准", { deferCritique: true });
   supervisor.agent = {
     prompt: async () => { supervisor.directives.push("继续根据最新证据修正当前未达标点"); },
   };
@@ -27,6 +30,59 @@ function preparedSupervisor(maxRedos) {
   assert.equal(drives.at(-1).round, 6);
   assert.equal(events.some((event) => event.kind === "objective" && event.status === "halted"), false);
   assert.equal(events.some((event) => event.kind === "log" && /4 轮|停手等你介入/.test(event.text)), false);
+  rmSync(work, { recursive: true, force: true });
+}
+
+// 模型即使每轮都换一句 inject_directive，只要完成门没有变化，也不能形成无限循环。
+{
+  const { work, supervisor, events } = preparedSupervisor(0);
+  const firstBatch = 6;
+  for (let round = 0; round < firstBatch; round++) await supervisor.review(`表面变化 ${round + 1}`);
+  assert.equal(events.filter((event) => event.kind === "drive").length, firstBatch,
+    "正常的前几轮自主修正仍应允许继续");
+
+  const resumed = new Supervisor({ workdir: work, testCmd: "", maxRedos: 0 });
+  const resumedEvents = [];
+  resumed.on("ui", (event) => resumedEvents.push(event));
+  resumed.agent = {
+    prompt: async () => { resumed.directives.push(`换一种措辞继续，但验收状态不变 ${Date.now()}`); },
+  };
+  for (let round = firstBatch; round < MAX_UNCHANGED_ACCEPTANCE_ROUNDS; round++) {
+    await resumed.review(`重启后的表面变化 ${round + 1}`);
+  }
+  assert.equal(
+    events.filter((event) => event.kind === "drive").length
+      + resumedEvents.filter((event) => event.kind === "drive").length,
+    MAX_UNCHANGED_ACCEPTANCE_ROUNDS - 1,
+    "达到无进展阈值的这一轮必须在派发前熔断",
+  );
+  const halted = resumedEvents.find((event) => event.kind === "objective" && event.status === "halted");
+  assert.match(halted?.reason ?? "", /无进展熔断/);
+  assert.deepEqual(resumed.currentStatus(), { phase: "halted", busy: false });
+  const saved = JSON.parse(readFileSync(join(work, ".goal-mode-pi", "state.json"), "utf8"));
+  assert.equal(saved.supervisorRuntime.unchangedAcceptanceRounds, MAX_UNCHANGED_ACCEPTANCE_ROUNDS,
+    "无进展计数必须跨应用重启持久化，不能通过重连绕过");
+  rmSync(work, { recursive: true, force: true });
+}
+
+// 即使未来语义检测再次漏掉某种新写法，宿主绝对保险丝也不能被模型绕过。
+{
+  const work = mkdtempSync(join(tmpdir(), "gm-supervisor-absolute-fuse-"));
+  const first = new Supervisor({ workdir: work, testCmd: "", maxRedos: 0 });
+  first.onUserTask("验证单任务自动重做绝不会再次跑到数百或数千轮", { deferCritique: true });
+  first.redoCount = MAX_AUTOMATED_REDO_SAFETY_LIMIT;
+  first.saveSupervisorState();
+
+  const resumed = new Supervisor({ workdir: work, testCmd: "", maxRedos: 0 });
+  const events = [];
+  resumed.on("ui", (event) => events.push(event));
+  let prompts = 0;
+  resumed.agent = { prompt: async () => { prompts++; resumed.directives.push("不得执行"); } };
+  await resumed.start();
+  assert.equal(prompts, 0, "达到绝对上限的持久化会话必须在启动模型前立即收口");
+  assert.equal(events.some((event) => event.kind === "drive"), false);
+  assert.match(events.find((event) => event.kind === "objective")?.reason ?? "", /不可绕过的防失控保险丝/);
+  assert.deepEqual(resumed.currentStatus(), { phase: "halted", busy: false });
   rmSync(work, { recursive: true, force: true });
 }
 

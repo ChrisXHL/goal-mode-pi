@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadGoalLedger } from "./goal-ledger.ts";
 import { loadProgressivePlan } from "./progressive-plan.ts";
@@ -6,6 +6,14 @@ import { loadTaskContract } from "./task-contract.ts";
 import { loadTaskLedger } from "./task-ledger.ts";
 
 export type CompactionParticipant = "executor" | "supervisor";
+export type CompactionParticipantStatus =
+	| "requested"
+	| "waiting"
+	| "compacting"
+	| "compacted"
+	| "synchronized"
+	| "skipped"
+	| "error";
 
 export interface SharedCompactionCheckpoint {
 	version: string;
@@ -34,6 +42,42 @@ export interface SharedCompactionCheckpoint {
 
 const readJson = (file: string): Record<string, any> => {
 	try { return JSON.parse(readFileSync(file, "utf8")); } catch { return {}; }
+};
+
+const atomicWriteJson = (file: string, value: unknown): void => {
+	const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
+	writeFileSync(temporary, JSON.stringify(value, null, 2));
+	renameSync(temporary, file);
+};
+
+/**
+ * executor 与 supervisor 是两个进程，coordination.json 的 read-modify-write
+ * 必须串行化；否则双方同时更新时会互相覆盖 participant 状态。
+ */
+const withCoordinationLock = (dir: string, update: () => void): void => {
+	const lock = join(dir, "coordination.lock");
+	const deadline = Date.now() + 750;
+	let descriptor: number | undefined;
+	while (descriptor == null) {
+		try {
+			descriptor = openSync(lock, "wx");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			try {
+				if (Date.now() - statSync(lock).mtimeMs > 10_000) unlinkSync(lock);
+			} catch {
+				// 另一进程可能刚好释放锁，直接进入下一次尝试。
+			}
+			if (Date.now() >= deadline) throw new Error("共享上下文协调锁超时");
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+		}
+	}
+	try {
+		update();
+	} finally {
+		closeSync(descriptor);
+		try { unlinkSync(lock); } catch { /* 已由陈旧锁恢复路径清理 */ }
+	}
 };
 
 const contextDir = (workdir: string, scopeId?: string) => scopeId
@@ -82,7 +126,7 @@ export function createSharedCompactionCheckpoint(workdir: string, initiator: Com
 			nextAction: taskLedger.taskId === String(state.taskId ?? "") && taskLedger.contractVersion === Number(state.contractVersion ?? 0) ? taskLedger.nextAction : "",
 		},
 	};
-	writeFileSync(join(dir, "checkpoint.json"), JSON.stringify(checkpoint, null, 2));
+	atomicWriteJson(join(dir, "checkpoint.json"), checkpoint);
 	return checkpoint;
 }
 
@@ -99,10 +143,24 @@ export function pendingSharedCompaction(workdir: string, participant: Compaction
 	return checkpoint as SharedCompactionCheckpoint;
 }
 
+export type SharedCompactionAction = "compact" | "synchronize" | "none";
+
+/**
+ * 共享的是事实检查点，不是强迫双方同时做昂贵的物理压缩。
+ * 每一侧只按自己的模型窗口决定是否 compact；未到线时确认同步即可。
+ */
+export function sharedCompactionAction(
+	localShouldCompact: boolean,
+	request: SharedCompactionCheckpoint | undefined,
+): SharedCompactionAction {
+	if (localShouldCompact) return "compact";
+	return request ? "synchronize" : "none";
+}
+
 export function markCompactionParticipant(
 	workdir: string,
 	participant: CompactionParticipant,
-	status: "requested" | "waiting" | "compacting" | "compacted" | "skipped" | "error",
+	status: CompactionParticipantStatus,
 	checkpoint: SharedCompactionCheckpoint,
 	message = "",
 	scopeId?: string,
@@ -110,15 +168,17 @@ export function markCompactionParticipant(
 	const dir = contextDir(workdir, scopeId);
 	mkdirSync(dir, { recursive: true });
 	const file = join(dir, "coordination.json");
-	const current = readJson(file);
-	const sameVersion = current.checkpointVersion === checkpoint.version;
-	writeFileSync(file, JSON.stringify({
-		checkpointVersion: checkpoint.version,
-		initiator: checkpoint.initiator,
-		updatedAt: new Date().toISOString(),
-		participants: {
-			...(sameVersion ? current.participants : {}),
-			[participant]: { status, message, updatedAt: new Date().toISOString() },
-		},
-	}, null, 2));
+	withCoordinationLock(dir, () => {
+		const current = readJson(file);
+		const sameVersion = current.checkpointVersion === checkpoint.version;
+		atomicWriteJson(file, {
+			checkpointVersion: checkpoint.version,
+			initiator: checkpoint.initiator,
+			updatedAt: new Date().toISOString(),
+			participants: {
+				...(sameVersion ? current.participants : {}),
+				[participant]: { status, message, updatedAt: new Date().toISOString() },
+			},
+		});
+	});
 }

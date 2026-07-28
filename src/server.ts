@@ -26,6 +26,7 @@ import { InterruptedRunHandoff } from "./interrupted-run-handoff.ts";
 import { startSupervisorWithRetry } from "./supervisor-start-retry.ts";
 import { isStatusOnlyFollowup, isSupervisorDirective } from "./task-contract.ts";
 import type { GoalModeState } from "./state.ts";
+import { shouldAutoStopSettledQueueRuntime } from "./session-runtime-policy.ts";
 import {
 	hasUnconfirmedStopBarrier,
 	resolveQueueSessionSlot,
@@ -945,9 +946,12 @@ const server = createServer((req, res) => {
 		const before = beforeRaw == null ? undefined : Number(beforeRaw);
 		if (!cwd || !existsSync(cwd)) return void res.writeHead(400).end("bad cwd");
 		if (beforeRaw != null && (!Number.isInteger(before) || before! < 0)) return void res.writeHead(400).end("bad cursor");
-		const transcript = readTranscriptPage(cwd, id, before);
-		if (!transcript) return void res.writeHead(404).end("no transcript");
-		res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(transcript));
+		void readTranscriptPage(cwd, id, before).then((transcript) => {
+			if (!transcript) return void res.writeHead(404).end("no transcript");
+			res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(transcript));
+		}).catch(() => {
+			if (!res.headersSent) res.writeHead(500).end("transcript unavailable");
+		});
 		return;
 	}
 	if (url.pathname === "/supervisor-history" && req.method === "GET") {
@@ -2325,6 +2329,15 @@ wss.on("connection", async (ws, req) => {
 			pendingSupervisorReview = undefined;
 			setSessionStatus(e.status === "reached" ? "✅" : "⚠", e.status === "reached" ? "监督验过，放行" : (e.reason || "监督已暂停，任务进度已保留"), true);
 			releaseQueueSlotAfterSupervisorSettles();
+			if (shouldAutoStopSettledQueueRuntime(runToken, exec.sessionId, e.status)) {
+				// 先让 objective/history/status 事件完整落盘并返回当前监听器，再停止
+				// executor + supervisor。历史查看不再启动 runtime；用户显式继续会话
+				// 使用普通 runToken，也不会被 Queue 生命周期策略误停。
+				setImmediate(() => {
+					if (runtimeStopping || !ownsConnectionClaim()) return;
+					void requestRuntimeStop!(false, 1000, "queue-session-settled");
+				});
+			}
 		}
 	});
 	void startSupervisorWithRetry(() => supervisor.start(), {

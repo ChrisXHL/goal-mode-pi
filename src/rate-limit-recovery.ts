@@ -1,4 +1,5 @@
 import {
+	classifyRetryError,
 	MAX_AGENT_RETRIES,
 	RetryController,
 	type RetryErrorCategory,
@@ -29,14 +30,37 @@ const configuredNumber = (value: number | undefined, envName: string, fallback: 
 	return Number.isFinite(candidate) && candidate > 0 ? Math.floor(candidate) : fallback;
 };
 
-const FINAL_FAILURE =
-	/retry failed after|auto.?retry.{0,40}(?:failed|cancelled)|retry cancelled|(?:auto-)?compaction failed|summarization failed|重试.{0,20}(?:失败|取消)|压缩.{0,20}失败/i;
+const FINAL_FAILURE_LINE =
+	/^(?:error:\s*)?(?:retry failed after\b|auto[- ]?retry\b.{0,80}\b(?:failed|cancelled)|retry cancelled\b|auto[- ]?compaction failed\b|summarization failed\b)/i;
 
 const stripTerminalControl = (data: string): string =>
 	data
 		.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
 		.replace(/\x1b\[[0-?]*[ -\/]*[@-~]/g, "")
 		.replace(/\r/g, "\n");
+
+/**
+ * 只认 Pi 自己输出的最终失败行，并只带上紧邻的根因上下文。
+ *
+ * 不能在整块 PTY 历史上搜索“重试失败/压缩失败”：执行端可能只是在自然语言里
+ * 汇报“未重试失败请求”，或者展示旧日志；把这种正文交给 unknown 分类会错误
+ * 触发 onGiveUp，进而把仍可继续的会话标成失败。
+ */
+const terminalFailureContext = (tail: string): string | undefined => {
+	const lines = tail.split("\n");
+	let failureLine = -1;
+	for (let index = lines.length - 1; index >= 0; index--) {
+		if (FINAL_FAILURE_LINE.test(lines[index].trim())) {
+			failureLine = index;
+			break;
+		}
+	}
+	if (failureLine < 0) return undefined;
+	return lines
+		.slice(Math.max(0, failureLine - 6), Math.min(lines.length, failureLine + 2))
+		.join("\n")
+		.trim();
+};
 
 /**
  * 原生 Pi 先完成自己的同轮短重试；只有终端明确报告最终失败后，本层才恢复。
@@ -92,10 +116,14 @@ export class RateLimitRecovery {
 	observeTerminal(data: string): boolean {
 		if (this.controller.cancelled) return false;
 		this.tail = `${this.tail}${stripTerminalControl(data)}`.slice(-12_000);
-		if (!FINAL_FAILURE.test(this.tail)) return false;
-		const failure = this.tail;
+		const failure = terminalFailureContext(this.tail);
+		if (!failure) return false;
 		this.tail = "";
-		return this.controller.schedule(failure);
+		const classified = classifyRetryError(failure);
+		// PTY 文本不是结构化错误源。这里只恢复能被明确证明为限流或瞬时网络
+		// 中断的最终失败；validation/unknown 等普通工具输出交给执行端和监督端处理。
+		if (!classified.retryable) return false;
+		return this.controller.schedule(classified);
 	}
 
 	/** RPC/进程层已有结构化错误时无需伪造终端文本。 */

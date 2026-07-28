@@ -7,6 +7,9 @@ let mainThreadSession = "";
 let mainThreadQueueOrigin = null;
 let threadSeq = 1;
 let activeThreadView = "main";
+let threadViewActive = !embeddedThread;
+let threadViewUseSeq = 0;
+const MAX_RETAINED_THREAD_FRAMES = 4;
 const openingThreadByPath = new Map();
 let activeQueueContext = null;
 let queueContextReturnView = "main";
@@ -105,6 +108,20 @@ function threadCwd() {
 function activeThreadSession() {
   return activeThreadView === "main" ? mainThreadSession : ($(activeThreadView)?.dataset.session || "");
 }
+function pruneInactiveThreadViews() {
+  const frames = [...document.querySelectorAll(".thread-frame")];
+  let excess = frames.length - MAX_RETAINED_THREAD_FRAMES;
+  if (excess <= 0) return;
+  const candidates = frames
+    .filter((frame) => frame.id !== activeThreadView && !!frame.dataset.session)
+    .sort((a, b) => Number(a.dataset.lastUsed || 0) - Number(b.dataset.lastUsed || 0));
+  for (const frame of candidates) {
+    if (excess-- <= 0) break;
+    // 这里只回收浏览器附件；服务端 runtime 继续持有 Pi、SessionWatch 与监督状态。
+    // 用户再次点开同一会话时会按 sessionId 重新 attach，不会停止或重跑任务。
+    frame.remove();
+  }
+}
 function activateThreadView(id) {
   activeQueueContext = null;
   queueContextRequestVersion++;
@@ -114,7 +131,12 @@ function activateThreadView(id) {
   activeThreadView = id;
   $("mainContent").hidden = id !== "main";
   $("threadFrames").classList.toggle("active", id !== "main");
-  for (const frame of document.querySelectorAll(".thread-frame")) frame.classList.toggle("active", frame.id === id);
+  setThreadViewActive(id === "main");
+  if (id !== "main" && $(id)) $(id).dataset.lastUsed = String(++threadViewUseSeq);
+  for (const frame of document.querySelectorAll(".thread-frame")) {
+    frame.classList.toggle("active", frame.id === id);
+    frame.contentWindow?.postMessage({ type: "thread-visibility", active: frame.id === id }, location.origin);
+  }
   $("rechoose").hidden = id === "main" ? !mode : false;
   updateQueueReturnEntry();
   renderSidebar();
@@ -123,6 +145,7 @@ function activateThreadView(id) {
     scheduleFit();
     requestAnimationFrame(() => { try { term?.focus(); } catch {} });
   }
+  queueMicrotask(pruneInactiveThreadViews);
 }
 async function stopSessionRuntime(path, session, knownRunToken = "") {
   if (!path || !knownRunToken) return false;
@@ -144,7 +167,9 @@ function showRuntimeStopFailure() {
 async function closeThreadView(id) {
   const frame = $(id); if (!frame) return;
   const runToken = frame.dataset.runToken || "";
-  const stopped = await stopSessionRuntime(frame.dataset.cwd || "", frame.dataset.session || "", runToken);
+  const stopped = frame.dataset.viewMode === "history"
+    ? true
+    : await stopSessionRuntime(frame.dataset.cwd || "", frame.dataset.session || "", runToken);
   if (!frame.isConnected || (frame.dataset.runToken || "") !== runToken) return;
   if (!stopped) {
     frame.contentWindow?.postMessage({ type: "thread-stop-failed" }, location.origin);
@@ -201,6 +226,7 @@ function openThread(path, session = "", forceNew = false, queueOrigin = null) {
   const id = `threadFrame${++threadSeq}`;
   const frame = document.createElement("iframe");
   frame.id = id; frame.className = "thread-frame"; frame.dataset.cwd = path; frame.dataset.session = session;
+  frame.dataset.lastUsed = String(++threadViewUseSeq);
   if (queueOrigin) setFrameQueueOrigin(frame, queueOrigin);
   frame.src = `/?embedded=1&cwd=${encodeURIComponent(path)}${session ? `&session=${encodeURIComponent(session)}` : ""}${forceNew ? "&new=1" : ""}`;
   $("threadFrames").appendChild(frame);
@@ -212,8 +238,24 @@ addEventListener("message", (event) => {
   if (event.data.type === "open-thread") requestThread(event.data.path, event.data.session || "", { queueOrigin: event.data.queueOrigin || null });
   if (event.data.type === "thread-runtime") {
     for (const frame of document.querySelectorAll(".thread-frame")) {
-      if (frame.contentWindow === event.source) frame.dataset.runToken = event.data.runToken || frame.dataset.runToken || "";
+      if (frame.contentWindow === event.source) {
+        frame.dataset.runToken = event.data.runToken || frame.dataset.runToken || "";
+        frame.contentWindow?.postMessage({ type: "thread-visibility", active: frame.id === activeThreadView }, location.origin);
+      }
     }
+  }
+  if (event.data.type === "thread-view-mode") {
+    for (const frame of document.querySelectorAll(".thread-frame")) {
+      if (frame.contentWindow === event.source) {
+        frame.dataset.viewMode = event.data.mode === "history" ? "history" : "live";
+        frame.contentWindow?.postMessage({ type: "thread-visibility", active: frame.id === activeThreadView }, location.origin);
+        if (event.data.mode === "history" && frame.dataset.cwd) void loadHistory(frame.dataset.cwd);
+        queueMicrotask(pruneInactiveThreadViews);
+      }
+    }
+  }
+  if (event.data.type === "thread-history-changed" && typeof event.data.cwd === "string") {
+    onHistoryChanged(event.data.cwd);
   }
   if (event.data.type === "thread-stop-failed" && embeddedThread) showRuntimeStopFailure();
   if (event.data.type === "thread-session") {
@@ -221,13 +263,24 @@ addEventListener("message", (event) => {
       if (frame.contentWindow === event.source) {
         frame.dataset.session = event.data.session || "";
         frame.dataset.runToken = event.data.runToken || frame.dataset.runToken || "";
+        frame.contentWindow?.postMessage({ type: "thread-visibility", active: frame.id === activeThreadView }, location.origin);
         if (frame.dataset.session && !frame.dataset.queueId) void discoverQueueOrigin(frame.id, frame.dataset.cwd, frame.dataset.session);
         renderSidebar();
+        queueMicrotask(pruneInactiveThreadViews);
       }
     }
   }
 });
-addEventListener("message", (event) => { if (event.data?.type === "thread-activated") { scheduleFit(); try { term?.focus(); } catch {} } });
+addEventListener("message", (event) => {
+  if (event.origin !== location.origin || event.data?.type !== "thread-activated") return;
+  scheduleFit();
+  void refreshActivatedLiveSession();
+  try { term?.focus(); } catch {}
+});
+addEventListener("message", (event) => {
+  if (event.origin !== location.origin || event.data?.type !== "thread-visibility") return;
+  setThreadViewActive(!!event.data.active);
+});
 
 // ============ 右栏：把关面板（SSE 常驻）============
 const supFeed = $("supFeed");
@@ -243,6 +296,7 @@ let gateActivityTimer = null;
 let restoringSupervisorRunToken = "";
 let supervisorHistoryRestoreGeneration = 0;
 let supervisorHistoryRetryTimer = null;
+let supervisorHistoryAbortController = null;
 let bufferedSupervisorLiveEvents = [];
 function atBottom(el) { return el.scrollHeight - el.scrollTop - el.clientHeight < 60; }
 function add(node) { const stick = atBottom(supFeed); supFeed.appendChild(node); if (stick) supFeed.scrollTop = supFeed.scrollHeight; }
@@ -269,6 +323,8 @@ function clearGateActivity() {
 }
 function resetSupervisorSnapshotView() {
   supervisorHistoryRestoreGeneration++;
+  supervisorHistoryAbortController?.abort();
+  supervisorHistoryAbortController = null;
   clearTimeout(supervisorHistoryRetryTimer);
   supervisorHistoryRetryTimer = null;
   restoringSupervisorRunToken = "";
@@ -375,7 +431,9 @@ function objectivePresentation(event) {
 
 function handle(e, { fromHistory = false } = {}) {
   // SSE 是全局通道；旧会话关闭时迟到的监督事件不能污染刚创建的新会话。
-  if (e.runToken && e.runToken !== activeRunToken) return;
+  // /supervisor-history 已由 cwd + session 精确限定；历史事件保存的是当时的
+  // runToken，查看时不能拿新的只读 view token 把它们全部过滤掉。
+  if (!fromHistory && e.runToken && e.runToken !== activeRunToken) return;
   switch (e.kind) {
     case "supervisor":
       if (e.sub === "text") {
@@ -395,11 +453,11 @@ function handle(e, { fromHistory = false } = {}) {
       else if (e.sub === "suggest") { supMsg = null; showSuggestion("代理命令", e.text); }
       break;
     case "supervisor-status": setSupervisorStatus(e, e.snapshotVersion); break;
-    case "drive": { supMsg = null; el("rule"); showSuggestion(e.round === 0 ? "开工前先把方向对齐" : `继续推进（第 ${e.round} 次）`); break; }
-    case "state": if (!fromHistory) renderState(e.state, e.snapshotVersion); break;
+    case "drive": { supMsg = null; el("rule"); showSuggestion(e.round === 0 ? "开工前先把方向对齐" : `继续推进（第 ${e.round} 次）`, e.text); break; }
+    case "state": if (!fromHistory || mode === "history") renderState(e.state, e.snapshotVersion); break;
 	case "objective": {
 	  const presentation = objectivePresentation(e);
-      if (!fromHistory && renderState(e.state, e.snapshotVersion)) {
+      if ((!fromHistory || mode === "history") && renderState(e.state, e.snapshotVersion)) {
 		$("life").textContent = presentation.life;
       }
       el("rule");
@@ -500,24 +558,50 @@ function resyncVisibleProjectAfterEventReconnect() {
   void loadHistory(path);
   void loadQueues(path);
 }
-const supervisorEventSource = new EventSource("/events");
-supervisorEventSource.onmessage = (m) => { try { handleLiveEvent(JSON.parse(m.data)); } catch {} };
-supervisorEventSource.onopen = () => {
-  void resyncSupervisorAfterEventReconnect();
-  resyncVisibleProjectAfterEventReconnect();
-};
+let supervisorEventSource = null;
+function stopSupervisorEventStream() {
+  if (!supervisorEventSource) return;
+  supervisorEventSource.onmessage = null;
+  supervisorEventSource.onopen = null;
+  supervisorEventSource.close();
+  supervisorEventSource = null;
+}
+function startSupervisorEventStream() {
+  if (!threadViewActive || supervisorEventSource) return;
+  const source = new EventSource("/events");
+  supervisorEventSource = source;
+  source.onmessage = (m) => {
+    if (supervisorEventSource !== source || !threadViewActive) return;
+    try { handleLiveEvent(JSON.parse(m.data)); } catch {}
+  };
+  source.onopen = () => {
+    if (supervisorEventSource !== source || !threadViewActive) return;
+    void resyncSupervisorAfterEventReconnect();
+    resyncVisibleProjectAfterEventReconnect();
+  };
+}
+startSupervisorEventStream();
 
 async function restoreSupervisorHistory(sessionId, runToken, expectedCwd) {
   clearTimeout(supervisorHistoryRetryTimer);
   supervisorHistoryRetryTimer = null;
+  supervisorHistoryAbortController?.abort();
+  supervisorHistoryAbortController = null;
+  if (!expectedCwd || !sessionId || !threadViewActive) return;
+  const requestController = new AbortController();
+  supervisorHistoryAbortController = requestController;
   const generation = ++supervisorHistoryRestoreGeneration;
   // 历史内容属于 cwd + session，但一次请求仍要绑定发起它的 runtime generation：
   // 旧请求即使稍后“切回”同一 token 也不能覆盖新恢复。连接换代由 4410 分支
   // 使用新 token 显式重发本函数，而不是放宽迟到响应的写入条件。
   const stillCurrent = () => generation === supervisorHistoryRestoreGeneration
-    && mode === "live" && activeSessionId === sessionId
+    && threadViewActive && supervisorHistoryAbortController === requestController
+    && (mode === "live" || mode === "history") && activeSessionId === sessionId
     && activeRunToken === runToken && current === expectedCwd;
-  if (!expectedCwd || !sessionId || !stillCurrent()) return;
+  if (!stillCurrent()) {
+    if (supervisorHistoryAbortController === requestController) supervisorHistoryAbortController = null;
+    return;
+  }
   restoringSupervisorRunToken = runToken;
   bufferedSupervisorLiveEvents = [];
   let replayedHistoryEvents = [];
@@ -528,7 +612,10 @@ async function restoreSupervisorHistory(sessionId, runToken, expectedCwd) {
       if (retryDelay) await new Promise((resolve) => setTimeout(resolve, retryDelay));
       if (!stillCurrent()) return;
       try {
-        const r = await fetch(`/supervisor-history?cwd=${encodeURIComponent(expectedCwd)}&id=${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+        const r = await fetch(`/supervisor-history?cwd=${encodeURIComponent(expectedCwd)}&id=${encodeURIComponent(sessionId)}`, {
+          cache: "no-store",
+          signal: supervisorHistoryAbortController.signal,
+        });
         if (!r.ok) throw new Error(`supervisor history ${r.status}`);
         history = await r.json();
         break;
@@ -549,7 +636,7 @@ async function restoreSupervisorHistory(sessionId, runToken, expectedCwd) {
     if (!stillCurrent()) return;
     supMsg = null;
     el("rule");
-    el("act", "监督记录已恢复 · 下面继续跟进");
+    el("act", mode === "history" ? "监督记录已恢复 · 这是只读历史" : "监督记录已恢复 · 下面继续跟进");
   } catch {
     if (stillCurrent()) {
       supFeed.innerHTML = "";
@@ -562,14 +649,24 @@ async function restoreSupervisorHistory(sessionId, runToken, expectedCwd) {
     }
   }
   finally {
-    if (generation !== supervisorHistoryRestoreGeneration) return;
+    const releaseRequest = () => {
+      if (supervisorHistoryAbortController === requestController) supervisorHistoryAbortController = null;
+    };
+    if (generation !== supervisorHistoryRestoreGeneration) {
+      releaseRequest();
+      return;
+    }
     // 没有稳定 event cursor 时绝不按内容猜测去重。相同文本可能是两次真实核查；
     // 宁可极窄竞态下重复一条，也不能把刚到的监督事件静默删掉。
     const liveEvents = bufferedSupervisorLiveEvents;
     bufferedSupervisorLiveEvents = [];
     restoringSupervisorRunToken = "";
-    if (!stillCurrent()) return;
+    if (!stillCurrent()) {
+      releaseRequest();
+      return;
+    }
     for (const event of liveEvents) handle(event);
+    releaseRequest();
   }
 }
 
@@ -630,7 +727,7 @@ function renderThinkingTrace(d) {
   card.append(sum, body);
 }
 async function pollThinking(epoch) {
-  if (!current || !mode || epoch !== thinkingEpoch) return;
+  if (!threadViewActive || !current || !mode || epoch !== thinkingEpoch) return;
   try {
     const r = await fetch(`/thinking/latest?cwd=${encodeURIComponent(current)}&run=${encodeURIComponent(activeRunToken)}`, { cache: "no-store" });
     if (r.ok) {
@@ -652,11 +749,42 @@ async function pollThinking(epoch) {
 }
 function startThinkingTrace() {
   clearInterval(thinkingTimer);
+  thinkingTimer = null;
   thinkingSeen = "";
   snapshotSince = Date.now();
   const epoch = ++thinkingEpoch;
+  if (!threadViewActive) return;
   pollThinking(epoch);
   thinkingTimer = setInterval(() => pollThinking(epoch), 1200);
+}
+
+function setThreadViewActive(active) {
+  const next = !!active;
+  if (threadViewActive === next) {
+    if (next) startSupervisorEventStream();
+    return;
+  }
+  threadViewActive = next;
+  if (!next) {
+    supervisorHistoryRestoreGeneration++;
+    supervisorHistoryAbortController?.abort();
+    supervisorHistoryAbortController = null;
+    clearTimeout(supervisorHistoryRetryTimer);
+    supervisorHistoryRetryTimer = null;
+    clearInterval(thinkingTimer);
+    thinkingTimer = null;
+    thinkingEpoch++;
+    stopExecutorTranscriptRefresh();
+    stopSupervisorEventStream();
+    return;
+  }
+  startSupervisorEventStream();
+  if (mode === "live" || mode === "loop") startThinkingTrace();
+  if (executorTranscriptState && !$("executorTranscript").hidden) setExecutorTranscriptOpen(true);
+  if (mode === "live") void refreshActivatedLiveSession();
+  else if (mode === "history" && current && activeSessionId && activeRunToken) {
+    void restoreSupervisorHistory(activeSessionId, activeRunToken, current);
+  }
 }
 
 // 拖文件到窗口别处时，别让 Electron 导航到 file:// 把 app 冲掉
@@ -670,6 +798,76 @@ let executorTranscriptState = null;
 let executorTranscriptRequestVersion = 0;
 let executorTranscriptRefreshTimer = null;
 let executorTranscriptUserClosed = false;
+let terminalReplayFinished = false;
+let terminalFallbackShown = false;
+let activatedLiveSessionRefresh = null;
+
+function terminalScreenHasVisibleText() {
+  const buffer = term?.buffer?.active;
+  if (!buffer) return false;
+  const start = Math.max(0, Number(buffer.viewportY || 0));
+  const rows = Math.max(1, Number(term?.rows || 1));
+  const end = Math.min(buffer.length, start + rows);
+  for (let row = start; row < end; row++) {
+    if (buffer.getLine(row)?.translateToString(true).trim()) return true;
+  }
+  return false;
+}
+
+function ensureVisibleSessionEvidence() {
+  if (mode !== "live" || !term || !terminalReplayFinished || !$("executorTranscript").hidden) return;
+  requestAnimationFrame(() => {
+    if (mode !== "live" || !term || !$("executorTranscript").hidden || terminalScreenHasVisibleText()) return;
+    if (executorTranscriptState && !executorTranscriptUserClosed) {
+      setExecutorTranscriptOpen(true);
+      return;
+    }
+    if (terminalFallbackShown) return;
+    terminalFallbackShown = true;
+    term.write("\r\n\x1b[90m[实时终端当前没有可回放画面；真实消息记录仍已保留，可点右上角“真实记录”查看。]\x1b[0m\r\n");
+  });
+}
+
+async function refreshActivatedLiveSession() {
+  if (mode !== "live" || !current || !activeSessionId || !activeRunToken) return;
+  const cwd = current;
+  const sessionId = activeSessionId;
+  const startingRunToken = activeRunToken;
+  const key = `${cwd}\0${sessionId}`;
+  if (activatedLiveSessionRefresh?.key === key) return activatedLiveSessionRefresh.promise;
+  const promise = (async () => {
+    if (executorTranscriptState?.cwd === cwd && executorTranscriptState?.sessionId === sessionId) {
+      await loadExecutorTranscriptPage({ refresh: true });
+    }
+    if (mode !== "live" || current !== cwd || activeSessionId !== sessionId) return;
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+      await restoreSupervisorHistory(sessionId, activeRunToken, cwd);
+      ensureVisibleSessionEvidence();
+      return;
+    }
+    const owner = await discoverActiveSessionRun(cwd, sessionId);
+    if (mode !== "live" || current !== cwd || activeSessionId !== sessionId) return;
+    if (owner.status !== "active") {
+      const historyRunToken = activeRunToken;
+      if (!enterHistoryView(sessionId, historyRunToken, cwd)) return;
+      await restoreSupervisorHistory(sessionId, historyRunToken, cwd);
+      return;
+    }
+    if (owner.runToken !== startingRunToken) resetSupervisorSnapshotView();
+    activeRunToken = owner.runToken;
+    setSupervisorStatus(owner.supervisorStatus, owner.supervisorSnapshotVersion);
+    if (owner.supervisorState) renderState(owner.supervisorState, owner.supervisorSnapshotVersion);
+    if (embeddedThread) parent.postMessage({ type: "thread-runtime", runToken: owner.runToken }, location.origin);
+    await restoreSupervisorHistory(sessionId, owner.runToken, cwd);
+    if (mode !== "live" || current !== cwd || activeSessionId !== sessionId || activeRunToken !== owner.runToken) return;
+    connectPty(sessionId, owner.runToken, false, true);
+    startThinkingTrace();
+  })().finally(() => {
+    if (activatedLiveSessionRefresh?.promise === promise) activatedLiveSessionRefresh = null;
+  });
+  activatedLiveSessionRefresh = { key, promise };
+  return promise;
+}
 
 function stopExecutorTranscriptRefresh() {
   clearInterval(executorTranscriptRefreshTimer);
@@ -686,11 +884,12 @@ function setExecutorTranscriptOpen(open, { userInitiated = false } = {}) {
   stopExecutorTranscriptRefresh();
   if (open && !executorTranscriptState.loadedOlder) {
     executorTranscriptRefreshTimer = setInterval(() => {
-      if (!$("executorTranscript").hidden) void loadExecutorTranscriptPage({ refresh: true });
+      if (threadViewActive && !$("executorTranscript").hidden) void loadExecutorTranscriptPage({ refresh: true });
     }, 3000);
   }
   if (!open) {
     scheduleFit();
+    ensureVisibleSessionEvidence();
     try { term && term.focus(); } catch {}
   }
 }
@@ -794,7 +993,13 @@ async function restoreExecutorTranscript(cwd, sessionId) {
 }
 
 $("executorTranscriptToggle").onclick = () => setExecutorTranscriptOpen($("executorTranscript").hidden, { userInitiated: true });
-$("executorTranscriptClose").onclick = () => setExecutorTranscriptOpen(false, { userInitiated: true });
+$("executorTranscriptClose").onclick = () => {
+  if (mode === "history") {
+    continueHistorySession();
+    return;
+  }
+  setExecutorTranscriptOpen(false, { userInitiated: true });
+};
 $("executorTranscriptEarlier").onclick = () => {
   const before = executorTranscriptState?.before;
   if (Number.isInteger(before)) void loadExecutorTranscriptPage({ before, prepend: true });
@@ -866,6 +1071,8 @@ function termTheme() {
 function makeTerminal(resume) {
   $("term").hidden = false;
   lastW = lastH = 0;
+  terminalReplayFinished = false;
+  terminalFallbackShown = false;
   term = new Terminal({
     fontFamily: '"SF Mono", ui-monospace, monospace', fontSize: 12, cursorBlink: true,
     theme: termTheme(),
@@ -1001,8 +1208,11 @@ function fmtRel(iso) {
   return `${Math.floor(s / (7 * 86400))} 周`;
 }
 
-const SIDE_SHOW = 5; // 每个项目默认露几条历史，多的收进"展开显示"
-const expanded = new Set();
+const SIDE_SHOW = 5;
+const SIDE_HISTORY_PAGE_SIZE = 30;
+const sidebarHistoryLimits = new Map();
+const HOME_HISTORY_PAGE_SIZE = 40;
+const homeHistoryLimits = new Map();
 
 function renderSidebar() {
   const box = $("projList");
@@ -1045,7 +1255,8 @@ function renderSidebar() {
     g.appendChild(h);
     // 项目下嵌套历史
     const hist = p.history || [];
-    const show = expanded.has(p.path) ? hist : hist.slice(0, SIDE_SHOW);
+    const visibleCount = Math.min(hist.length, Math.max(SIDE_SHOW, sidebarHistoryLimits.get(p.path) || SIDE_SHOW));
+    const show = hist.slice(0, visibleCount);
     for (const it of show) {
       const r = document.createElement("div");
       r.className = "hrow " + it.status + (it.session && it.session === visibleSession && p.path === visibleCwd ? " active" : "");
@@ -1057,14 +1268,34 @@ function renderSidebar() {
       g.appendChild(r);
     }
     if (hist.length > SIDE_SHOW) {
-      const e = document.createElement("div");
-      e.className = "expand";
-      e.textContent = expanded.has(p.path) ? "收起" : "展开显示";
-      e.onclick = () => {
-        expanded.has(p.path) ? expanded.delete(p.path) : expanded.add(p.path);
-        renderSidebar();
-      };
-      g.appendChild(e);
+      const controls = document.createElement("div");
+      controls.className = "history-controls";
+      if (visibleCount < hist.length) {
+        const more = document.createElement("button");
+        more.className = "expand";
+        more.type = "button";
+        const nextCount = Math.min(hist.length, visibleCount + SIDE_HISTORY_PAGE_SIZE);
+        more.textContent = visibleCount === SIDE_SHOW
+          ? `展开 ${nextCount - visibleCount} 条`
+          : `再显示 ${nextCount - visibleCount} 条 · ${visibleCount}/${hist.length}`;
+        more.onclick = () => {
+          sidebarHistoryLimits.set(p.path, nextCount);
+          renderSidebar();
+        };
+        controls.appendChild(more);
+      }
+      if (visibleCount > SIDE_SHOW) {
+        const collapse = document.createElement("button");
+        collapse.className = "expand";
+        collapse.type = "button";
+        collapse.textContent = "收起";
+        collapse.onclick = () => {
+          sidebarHistoryLimits.delete(p.path);
+          renderSidebar();
+        };
+        controls.appendChild(collapse);
+      }
+      g.appendChild(controls);
     }
     box.appendChild(g);
   }
@@ -1110,7 +1341,6 @@ function showHome(path) {
   loadQueues(path);
 }
 async function loadHistory(path) {
-  const list = $("histList");
   const requestVersion = (historyRequestVersion.get(path) || 0) + 1;
   historyRequestVersion.set(path, requestVersion);
   try {
@@ -1123,37 +1353,70 @@ async function loadHistory(path) {
     if (project) { project.history = h.entries || []; project.pending = h.pending || 0; renderSidebar(); }
     if (path !== current || $("projHome").hidden) return;
     $("pendCount").textContent = h.pending ? `还有 ${h.pending} 件等着干` : "";
-    const next = document.createDocumentFragment();
-    if (!h.entries.length) {
-      const d = document.createElement("div");
-      d.className = "hist-empty";
-      d.textContent = "这个项目还没干过活。点上面开始。";
-      next.appendChild(d);
-    } else {
-      for (const it of h.entries) {
-        const d = document.createElement("div");
-        d.className = "h-item" + (it.status === "blocked" ? " blocked" : it.status === "open" ? " open" : it.status === "running" ? " running" : "");
-        d.innerHTML = `<span class="st"></span><span class="g"></span><span class="t"></span>`;
-        d.querySelector(".st").textContent = it.status === "done" ? "✓" : it.status === "blocked" ? "⚠" : it.status === "running" ? "●" : "○";
-        d.querySelector(".g").textContent = it.goal;
-        d.querySelector(".t").textContent = it.status === "running" ? "进行中" : fmtT(it.time);
-        d.title = (it.notes || []).join("\n") || it.goal;
-        d.style.cursor = "pointer";
-        d.onclick = () => openHistoryItem(path, it);
-        next.appendChild(d);
-      }
-    }
-    // 新数据完整到位后一次替换，避免状态更新时先清空再闪回。
-    list.replaceChildren(next);
+    renderProjectHistoryList(path, h.entries || []);
   } catch {
     if (path === current && !$("projHome").hidden) $("pendCount").textContent = "";
   }
+}
+function renderProjectHistoryList(path, entries) {
+  if (path !== current || $("projHome").hidden) return;
+  const list = $("histList");
+  const next = document.createDocumentFragment();
+  if (!entries.length) {
+    const d = document.createElement("div");
+    d.className = "hist-empty";
+    d.textContent = "这个项目还没干过活。点上面开始。";
+    next.appendChild(d);
+  } else {
+    const visibleCount = Math.min(entries.length, Math.max(HOME_HISTORY_PAGE_SIZE, homeHistoryLimits.get(path) || HOME_HISTORY_PAGE_SIZE));
+    for (const it of entries.slice(0, visibleCount)) {
+      const d = document.createElement("div");
+      d.className = "h-item" + (it.status === "blocked" ? " blocked" : it.status === "open" ? " open" : it.status === "running" ? " running" : "");
+      d.innerHTML = `<span class="st"></span><span class="g"></span><span class="t"></span>`;
+      d.querySelector(".st").textContent = it.status === "done" ? "✓" : it.status === "blocked" ? "⚠" : it.status === "running" ? "●" : "○";
+      d.querySelector(".g").textContent = it.goal;
+      d.querySelector(".t").textContent = it.status === "running" ? "进行中" : fmtT(it.time);
+      d.title = (it.notes || []).join("\n") || it.goal;
+      d.style.cursor = "pointer";
+      d.onclick = () => openHistoryItem(path, it);
+      next.appendChild(d);
+    }
+    if (visibleCount < entries.length) {
+      const more = document.createElement("button");
+      more.className = "hist-more";
+      more.type = "button";
+      const nextCount = Math.min(entries.length, visibleCount + HOME_HISTORY_PAGE_SIZE);
+      more.textContent = `再显示 ${nextCount - visibleCount} 条 · 已显示 ${visibleCount}/${entries.length}`;
+      more.onclick = () => {
+        homeHistoryLimits.set(path, nextCount);
+        renderProjectHistoryList(path, entries);
+      };
+      next.appendChild(more);
+    }
+    if (visibleCount > HOME_HISTORY_PAGE_SIZE) {
+      const collapse = document.createElement("button");
+      collapse.className = "hist-more";
+      collapse.type = "button";
+      collapse.textContent = "收起历史";
+      collapse.onclick = () => {
+        homeHistoryLimits.delete(path);
+        renderProjectHistoryList(path, entries);
+        $("home").scrollTop = 0;
+      };
+      next.appendChild(collapse);
+    }
+  }
+  // 新数据完整到位后一次替换，避免状态更新时先清空再闪回。
+  list.replaceChildren(next);
 }
 const historyRefreshTimers = new Map();
 const historyRequestVersion = new Map();
 // 历史变了直接读该项目：不再先绕行 /projects。高频状态事件合并为一次刷新。
 function onHistoryChanged(cwd) {
-  if (embeddedThread) return;
+  if (embeddedThread) {
+    parent.postMessage({ type: "thread-history-changed", cwd }, location.origin);
+    return;
+  }
   const project = projects.find((p) => p.path === cwd);
   const visibleCwd = threadCwd();
   if (cwd !== current && cwd !== visibleCwd && !project?.history?.length) return; // 真正后台且从未展开的项目继续懒加载
@@ -2078,10 +2341,55 @@ async function discoverActiveSessionRun(path, sessionId) {
 function freshRunToken() {
   return globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
 }
-function startLive(resumeSession, { forceNew = false } = {}) {
+
+function enterHistoryView(sessionId, runToken, runCwd) {
+  if (mode !== "live" || current !== runCwd || activeSessionId !== sessionId || activeRunToken !== runToken) return false;
+  if (ws) { try { ws.onclose = null; ws.close(); } catch {} ws = null; }
+  try { ro && ro.disconnect(); } catch {}
+  removeEventListener("resize", scheduleFit);
+  if (term) { term.dispose(); term = null; }
+  fit = null;
+  ro = null;
+  clearTimeout(bootTimer);
+  clearTimeout(bootHardTimer);
+  booting = false;
+  $("termBoot").hidden = true;
+  $("termBoot").classList.remove("fading");
+  $("term").hidden = true;
+  $("term").innerHTML = "";
+  mode = "history";
+  if (embeddedThread) parent.postMessage({ type: "thread-view-mode", mode: "history" }, location.origin);
+  $("life").textContent = "历史记录 · 未启动执行";
+  $("life").classList.remove("on");
+  $("rechoose").textContent = "返回项目";
+  $("execLabel").textContent = "已保存的真实会话记录";
+  $("executorTranscriptToggle").hidden = true;
+  $("executorTranscriptClose").textContent = "继续会话";
+  setExecutorTranscriptOpen(true);
+  if (!embeddedThread) {
+    mainThreadSession = sessionId;
+    renderSidebar();
+    updateQueueReturnEntry();
+    void discoverQueueOrigin("main", runCwd, sessionId);
+  }
+  return true;
+}
+
+function continueHistorySession() {
+  if (mode !== "history" || !current || !activeSessionId) return;
+  const runCwd = current;
+  const sessionId = activeSessionId;
+  stopRun();
+  current = runCwd;
+  startLive(sessionId, { resumeInactive: true });
+}
+
+function startLive(resumeSession, { forceNew = false, resumeInactive = false } = {}) {
   if (!current) return;
   const sessId = typeof resumeSession === "string" ? resumeSession : ""; // 按钮 onclick 会传 MouseEvent，归一化
   resetExecutorTranscript();
+  $("executorTranscriptClose").textContent = "看实时终端";
+  $("rechoose").textContent = "结束，回项目";
   if (!embeddedThread && sessId !== mainThreadSession) mainThreadQueueOrigin = null;
   // 防住快速切换历史/重复点击造成的双连接。旧 onclose 先解绑，服务端仍会收到
   // close 并按旧 generation 清理，但浏览器不会再为它安排重连。
@@ -2092,6 +2400,7 @@ function startLive(resumeSession, { forceNew = false } = {}) {
   reconnectStableTimer = null;
   activeSessionId = sessId;
   mode = "live";
+  if (embeddedThread) parent.postMessage({ type: "thread-view-mode", mode: "live" }, location.origin);
   const provisionalRunToken = freshRunToken();
   activeRunToken = provisionalRunToken;
   if (embeddedThread) parent.postMessage({ type: "thread-runtime", runToken: provisionalRunToken }, location.origin);
@@ -2122,6 +2431,10 @@ function startLive(resumeSession, { forceNew = false } = {}) {
         if (owner.supervisorState) renderState(owner.supervisorState, owner.supervisorSnapshotVersion);
         if (embeddedThread) parent.postMessage({ type: "thread-runtime", runToken: owner.runToken }, location.origin);
         attachExisting = true;
+      } else if (!resumeInactive) {
+        if (!enterHistoryView(sessId, runToken, runCwd)) return;
+        await restoreSupervisorHistory(sessId, runToken, runCwd);
+        return;
       }
     }
     if (sessId) await restoreSupervisorHistory(sessId, runToken, runCwd);
@@ -2248,7 +2561,14 @@ function connectPty(sessId, runToken, forceNew = false, attachExisting = false) 
     const control = binaryData ? handleTerminalReplayControl(binaryData) : handleTerminalInputControl(e.data);
     if (control) {
       if (control === "replay-start") replayingTerminal = true;
-      else if (control === "replay-end") replayingTerminal = false;
+      else if (control === "replay-end") {
+        replayingTerminal = false;
+        terminalReplayFinished = true;
+        // xterm 的 write 是异步解析队列。用空 write 的回调等前面所有 ANSI
+        // 回放真正落到 buffer 后再判断，避免大段回放尚未解析完就误报空屏。
+        if (term) term.write("", ensureVisibleSessionEvidence);
+        else ensureVisibleSessionEvidence();
+      }
       return;
     }
     const output = typeof e.data === "string" ? e.data : binaryData;

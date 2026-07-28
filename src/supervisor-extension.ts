@@ -9,7 +9,7 @@ import { appendSupervisorMemory, appendUserMemory } from "./supervisor-memory.ts
 import { loadProgressivePlan, needsWorkBreakdown, progressivePlanBrief, saveProgressivePlan, validateWorkPlan, verifyProgressiveWorkItem, type WorkItem } from "./progressive-plan.ts";
 import { goalLedgerBrief, loadGoalLedger, needsGoalLedger, saveGoalLedger, validateGoalLedger, verifyLedgerItem, type GoalLedgerItem } from "./goal-ledger.ts";
 import { loadTaskContract, taskContractText } from "./task-contract.ts";
-import { coverage, isCurrentResearchLedger, isTextFetchBlocked, loadResearchLedger, normalizeResearchAccess, normalizeResearchSourceKind, RESEARCH_ACCESS_VALUES, RESEARCH_SOURCE_KINDS, researchCompletionProblem, saveResearchLedger, validateResearchFields } from "./research-ledger.ts";
+import { coverage, isCurrentResearchLedger, isTextFetchBlocked, loadResearchLedger, needsResearchEvidenceContract, normalizeResearchAccess, normalizeResearchEvidencePolicy, normalizeResearchSourceKind, RESEARCH_ACCESS_VALUES, RESEARCH_EVIDENCE_POLICIES, RESEARCH_SOURCE_KINDS, researchCompletionProblem, saveResearchLedger, validateResearchFields } from "./research-ledger.ts";
 import { isCurrentTaskLedger, loadTaskLedger, saveTaskLedger, taskCompletionProblem, validateRequirements, type AttemptOutcome, type BlockerKind, type EvidenceKind, type GapStatus } from "./task-ledger.ts";
 import { deriveExperienceCandidate, experiencePackText, promoteExperience, proposeExperience, recordExperienceOutcome, retrieveExperiencePack, reviseExperience, type ExperienceOutcome } from "./experience-engine.ts";
 import { freezeProblem, implementationProblem, isProductBuildTask, loadProductRequirements, saveProductRequirements, validateProductRequirements, type ProductRequirement } from "./product-requirement-ledger.ts";
@@ -60,6 +60,55 @@ export function executorRequestsUserParticipation(message: string): boolean {
 
 export function isUserParticipationDirective(message: string): boolean {
 	return String(message || "").trim().startsWith(USER_PARTICIPATION_PREFIX);
+}
+
+/**
+ * 证据门只拦真正会改变外部系统的命令。描述 schema、预览 PUT 或明确说
+ * “不写入”的审查命令不能被误拦。
+ */
+export function directiveRequestsExternalMutation(message: string): boolean {
+	const lines = String(message || "").split(/\n+/).map((line) => line.trim()).filter(Boolean);
+	return lines.some((line) => {
+		if (/(?:不|不要|不得|禁止|先不|尚不|无需|未允许)[^。；;]{0,48}(?:写入|写回|更正到|更新到|删除|PUT|POST|PATCH|DELETE|confirm-write)/i.test(line)) return false;
+		if (/(?:只|仅).{0,24}(?:预览|校验|审查|检查|读取|GET)[^。；;]{0,48}(?:PUT|POST|PATCH|DELETE)/i.test(line)) return false;
+		return /--confirm-(?:write|delete)\b/i.test(line)
+			|| /(?:执行|发送|调用|开始|立即执行|重试)\s*[`*_]*(?:PUT|POST|PATCH|DELETE)\b/i.test(line)
+			|| /(?:写入|写回|更正到|更新到|删除).{0,24}(?:数据库|生产环境|线上系统|管理端)/i.test(line);
+	});
+}
+
+/**
+ * 用户可以在任务合同里提前把“满足已写明条件后的数据新增/写入”完整委托给
+ * agent。此类授权不是查询请求，也不是监督自行扩权；完成准确目标、数量、
+ * 方法和 payload 验证后，监督的精确代理命令就是该任务内的自然语言确认。
+ *
+ * 删除、付款、签署、法律决定、发布和真实账户持有者审批仍不能由这条规则代判。
+ */
+export function taskDelegatesDataMutationApproval(taskText: string): boolean {
+	const normalized = String(taskText || "").replace(/\s+/g, " ").trim();
+	if (!normalized) return false;
+	if (/(?:删除|销毁|付款|购买|转账|签约|签署|签字|法律决定|发布|下架|delete|destroy|payment|purchase|transfer|contract|signature|legal|publish|unpublish)/i.test(normalized))
+		return false;
+	const delegates = /(?:全程|整个过程).{0,16}(?:我|用户)?(?:不参与|无需参与|不用参与|不介入)|(?:无需|不需要|不用|不要).{0,16}(?:我|用户).{0,12}(?:确认|批准|参与|介入)|(?:自动|直接).{0,16}(?:执行|写入|写回|更新|新增|新建|创建)|(?:由|让|授权).{0,12}(?:监督|代理|agent).{0,16}(?:决定|拍板|确认|批准|执行|下令)|(?:without|no).{0,16}(?:user|my).{0,12}(?:confirmation|participation|approval)|(?:agent|supervisor).{0,16}(?:is authorized|may approve|decides|can execute)/i.test(normalized);
+	const dataMutation = /(?:新增|新建|创建).{0,20}(?:记录|型号|产品|数据)|(?:写入|写回|更正到|更新到|修改).{0,20}(?:数据库|管理端|外部系统)|(?:执行|发送|调用).{0,12}(?:POST|PUT|PATCH)\b|(?:create|add|write|update).{0,20}(?:record|model|product|database)|\b(?:POST|PUT|PATCH)\b/i.test(normalized);
+	return delegates && dataMutation;
+}
+
+function delegatedDataMutationParticipation(
+	taskText: string,
+	params: {
+		category: string;
+		blocker: string;
+		evidence: string;
+		why_user_is_irreplaceable: string;
+		exact_request: string;
+	},
+): boolean {
+	if (params.category !== "external_authority" || !taskDelegatesDataMutationApproval(taskText)) return false;
+	const request = `${params.blocker}\n${params.evidence}\n${params.why_user_is_irreplaceable}\n${params.exact_request}`;
+	if (/(?:账户持有者|管理员审批|第三方审批|法定代表人|签名|签字|付款|银行|监管|owner approval|admin approval|third-party approval|signature|payment|bank|regulator)/i.test(request))
+		return false;
+	return /(?:确认|授权|批准|写入|写回|新增|新建|创建|数据库|记录|型号|POST|PUT|PATCH|approve|authorize|write|create|record|model|database)/i.test(request);
 }
 
 /** Exa key：env 优先，否则读 ~/.goal-mode-pi/config.json。有则 web_search 走语义搜索，无则 Bing 兜底。 */
@@ -394,20 +443,32 @@ export function createSupervisorExtension(
 		pi.registerTool({
 			name: "set_research_contract",
 			label: "Set Research Contract",
-			description: "研究开始前定义字段清单与官方域名。字段是采集完成度的唯一口径；critical 字段必须有官方来源和两个独立来源一致才可完成。",
+			description: `研究开始前定义字段、官方域名和逐字段证据规则。任何准备用于外部写入或关键结论的字段必须 critical=true。evidence_policy 必须显式选择：official_or_two_independent=官方值即可，官方没有时需两家独立来源一致；official_and_independent=官方值还需至少一家独立来源一致；two_independent=需两家独立来源一致。旧合同仍按严格规则处理。`,
 			parameters: Type.Object({
 				official_domains: Type.Array(Type.String(), { minItems: 1 }),
-				fields: Type.Array(Type.Object({ id: Type.String(), label: Type.String(), critical: Type.Boolean() }), { minItems: 1 }),
+				fields: Type.Array(Type.Object({
+					id: Type.String(),
+					label: Type.String(),
+					critical: Type.Boolean(),
+					evidence_policy: Type.String({ description: `合法值：${RESEARCH_EVIDENCE_POLICIES.join(", ")}` }),
+				}), { minItems: 1 }),
 			}),
 			execute: async (_id, params) => {
 				if (!isCurrent()) return stale();
-				const fields = (params.fields ?? []).map((field) => ({ id: field.id.trim(), label: field.label.trim(), critical: field.critical }));
+				const fields = (params.fields ?? []).map((field) => ({
+					id: field.id.trim(),
+					label: field.label.trim(),
+					critical: field.critical,
+					evidencePolicy: normalizeResearchEvidencePolicy(field.evidence_policy),
+				}));
+				const invalidPolicy = fields.find((field) => !field.evidencePolicy);
+				if (invalidPolicy) return text(`拒绝：字段 ${invalidPolicy.id || "(未命名)"} 的 evidence_policy 无法识别。合法值：${RESEARCH_EVIDENCE_POLICIES.join("、")}。`);
 				const error = validateResearchFields(fields);
 				if (error) return text(`拒绝：${error}`);
 				const officialDomains = [...new Set((params.official_domains ?? []).map((domain) => domain.trim().toLowerCase()).filter(Boolean))];
 				if (!officialDomains.length) return text("拒绝：至少提供一个官方域名。");
 				saveResearchLedger(state.workdir, { taskId: state.taskId, contractVersion: state.contractVersion, goal: state.goal, officialDomains, fields, visits: [], evidence: [] }, state.scopeId);
-				return text(`研究合同已建立：${fields.map((field) => field.id).join("、")}。先深挖 ${officialDomains.join("、")}；文本抓取受限时改用已登录浏览器，并记录每个尝试入口。`);
+				return text(`研究合同已建立：${fields.map((field) => `${field.id}(${field.evidencePolicy})`).join("、")}。先深挖 ${officialDomains.join("、")}；文本抓取受限时改用已登录浏览器，并记录每个尝试入口。`);
 			},
 		});
 
@@ -470,7 +531,7 @@ export function createSupervisorExtension(
 				const ledger = loadResearchLedger(state.workdir, state.scopeId);
 				if (!isCurrentResearchLedger(ledger, state.taskId, state.contractVersion)) return text("尚未建立当前研究合同。");
 				const rows = coverage(ledger);
-				return text(`访问 ${ledger.visits.length} 个入口，记录 ${ledger.evidence.length} 条证据。\n${rows.map((row) => `${row.field.id}（${row.field.label}）：${row.state}${row.values.length ? ` = ${row.values.join(" | ")}` : ""}`).join("\n")}\n${researchCompletionProblem(ledger, state.taskId, state.contractVersion) ?? "关键字段已达到完成条件。"}`);
+				return text(`访问 ${ledger.visits.length} 个入口，记录 ${ledger.evidence.length} 条证据。\n${rows.map((row) => `${row.field.id}（${row.field.label}｜${row.policy}）：${row.state}${row.values.length ? ` = ${row.values.join(" | ")}` : ""}${row.warning ? `；${row.warning}` : ""}`).join("\n")}\n${researchCompletionProblem(ledger, state.taskId, state.contractVersion) ?? "关键字段已达到完成条件。"}`);
 			},
 		});
 
@@ -527,6 +588,18 @@ export function createSupervisorExtension(
 			execute: async (_id, params) => {
 				if (!isCurrent()) return stale();
 				if (directiveDelegatesToUser(params.message)) return text("拒绝：这条指令把问题抛给了用户。先要求执行端换信息源、工具、实现或验证路径；只有用户拥有不可替代的权限、凭证、物理能力或不可逆决定权时，才可使用 request_user_participation。");
+				const contract = loadTaskContract(state.workdir, state.scopeId);
+				const taskText = `${taskContractText(contract, state.goal)}\n${state.latestRequest}`;
+				const researchLedger = loadResearchLedger(state.workdir, state.scopeId);
+				if (
+					directiveRequestsExternalMutation(params.message)
+					&& (needsResearchEvidenceContract(taskText) || isCurrentResearchLedger(researchLedger, state.taskId, state.contractVersion))
+				) {
+					const researchProblem = researchCompletionProblem(researchLedger, state.taskId, state.contractVersion);
+					if (researchProblem) {
+						return text(`拒绝：外部写入前证据门未通过：${researchProblem} 先按本次研究合同补证、排除冲突或从 payload 移除未达标字段；不得先写入再在完成时补证。`);
+					}
+				}
 				state.workRevision = (state.workRevision ?? 0) + 1;
 				state.lastTestPassed = false;
 				state.lastTestRevision = -1;
@@ -555,6 +628,13 @@ export function createSupervisorExtension(
 			execute: async (_id, params) => {
 				if (!isCurrent()) return stale();
 				if (state.completed) return text("拒绝：当前任务已完成，不能再创建用户参与请求。");
+				const contract = loadTaskContract(state.workdir, state.scopeId);
+				const taskText = `${taskContractText(contract, state.goal)}\n${state.latestRequest ?? ""}`;
+				if (delegatedDataMutationParticipation(taskText, params)) {
+					return text(
+						"拒绝：当前用户任务已经明确授权在既定条件满足后新增/写入数据，并要求全程不再参与；这不是用户不可替代的外部授权。请先独立核对准确目标、数量、方法、payload 差异和回读方案，再用 inject_directive 以用户代理身份下达精确执行命令。该命令在原任务授权范围内构成自然语言确认，执行端不得再次向用户索要确认。若实际范围超出原合同，或涉及删除、付款、签署、发布、凭证/验证码，再重新使用用户参与门禁。",
+					);
+				}
 				if (!onUserParticipation) return text("拒绝：当前宿主不支持可持久化的用户参与门禁；不能把请求降级成普通执行指令。");
 				if (userParticipationIssued) return text("拒绝：本轮已经创建过一条用户参与请求，不能重复或追加。");
 				const ledger = loadTaskLedger(state.workdir, state.scopeId);
@@ -987,8 +1067,9 @@ export function createSupervisorExtension(
 					const productProblem = implementationProblem(loadProductRequirements(state.workdir, state.scopeId), taskId, contractVersion);
 					if (productProblem) return text(`拒绝：${productProblem}`);
 				}
-				if (/调研|分析|研究|对比|评估|报告|市场|数据|可行性/.test(`${state.goal}\n${state.latestRequest}`)) {
-					const researchProblem = researchCompletionProblem(loadResearchLedger(state.workdir, state.scopeId), taskId, contractVersion);
+				const researchLedger = loadResearchLedger(state.workdir, state.scopeId);
+				if (needsResearchEvidenceContract(fullTask) || isCurrentResearchLedger(researchLedger, taskId, contractVersion)) {
+					const researchProblem = researchCompletionProblem(researchLedger, taskId, contractVersion);
 					if (researchProblem) return text(`拒绝：${researchProblem} 不能把单页抓取失败或单一转载写成“未公开”。`);
 				}
 				const files = (params.files_inspected ?? "").trim();

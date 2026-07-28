@@ -208,7 +208,8 @@ assert.match(renderer, /status: "unknown"/, "网络或 5xx 必须保持未知并
 assert.match(server, /active session runtime is changing generation/, "runtime 存在但代际暂不一致时不能伪装成 404");
 assert.match(server, /url\.pathname === "\/sessions\/stop"/, "只有显式结束动作才能停止通用 session runtime");
 assert.match(renderer, /function stopSessionRuntime\(/, "手动和 Queue 会话必须共用显式停止入口");
-assert.match(renderer, /const stopped = await stopSessionRuntime\(frame\.dataset\.cwd/, "关闭内部会话必须等待显式停止确认，而非依赖 WS close");
+assert.match(renderer, /const stopped = frame\.dataset\.viewMode === "history"[\s\S]*?: await stopSessionRuntime\(frame\.dataset\.cwd/,
+  "运行中的内部会话必须等待显式停止确认；只读历史没有 runtime，不应伪造停止请求");
 assert.match(renderer, /if \(!path \|\| !knownRunToken\) return false;/,
   "初始化期还没有 sessionId 时，也必须能凭 cwd + runToken 显式停止");
 assert.match(renderer, /const sessionQuery = session \? `&session=/,

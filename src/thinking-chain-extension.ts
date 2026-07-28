@@ -3,7 +3,7 @@ import { basename, dirname, join } from "node:path";
 import { createLocalBashOperations, type BashOperations, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { EXECUTOR_CORE_TOOLS, injectExplicitSkills, offloadLargeToolResult, registerCapabilityGateway } from "./capability-runtime.ts";
-import { createSharedCompactionCheckpoint, markCompactionParticipant, pendingSharedCompaction } from "./context-coordination.ts";
+import { createSharedCompactionCheckpoint, markCompactionParticipant, pendingSharedCompaction, sharedCompactionAction } from "./context-coordination.ts";
 import { modelCompactionPolicy } from "./compaction-policy.ts";
 import { captureTaskContract, isContinuationOnly, isSupervisorDirective, loadTaskContract, normalizeUserTaskText, shouldStartNewTask, taskContractBrief, taskContractText, type TaskContract } from "./task-contract.ts";
 import { loadProgressivePlan, needsWorkBreakdown, progressivePlanBrief, saveProgressivePlan, validateWorkPlan, type WorkItem } from "./progressive-plan.ts";
@@ -376,7 +376,29 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 		const historyChars = JSON.stringify(entries).length;
 		const hasCompressibleHistory = entries.length >= 12 && historyChars >= 80_000 && entries.length >= lastCompactionAttemptEntries + 8;
 		const coordinatedRequest = pendingSharedCompaction(cwd, "executor", scopeId);
-		if ((!policy.shouldCompact && !coordinatedRequest) || compacting || !hasCompressibleHistory) {
+		const compactionAction = sharedCompactionAction(policy.shouldCompact, coordinatedRequest);
+		if (compactionAction === "synchronize" && coordinatedRequest && !compacting) {
+			markCompactionParticipant(
+				cwd,
+				"executor",
+				"synchronized",
+				coordinatedRequest,
+				`已接收共享检查点；当前 ${usage.percent.toFixed(0)}% 未到本模型 ${policy.triggerPercent.toFixed(0)}% 压缩线`,
+				scopeId,
+			);
+			writeContextStatus({
+				status: "active",
+				model: policy.modelId,
+				tokens: usage.tokens,
+				contextWindow: policy.contextWindow,
+				percent: usage.percent,
+				triggerTokens: policy.triggerTokens,
+				triggerPercent: policy.triggerPercent,
+				message: "已与监督端同步任务检查点；当前上下文未到压缩线",
+			});
+			return;
+		}
+		if (compactionAction !== "compact" || compacting || !hasCompressibleHistory) {
 			if (!compacting && !hasCompressibleHistory) modelBudgetPauseRequested = false;
 			return;
 		}

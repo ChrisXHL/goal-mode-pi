@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { needsResearchEvidenceContract } from "./research-ledger.ts";
 
 /**
  * 监督策略：模块化。
@@ -99,8 +100,10 @@ ${roleRule}`;
 export function userParticipationPolicy(role: ConversationRole): string {
 	const roleRule = role === "supervisor"
 		? `监督端必须先核对 task ledger 里真实、不同的失败尝试，并向执行端下达下一条可行命令。普通 inject_directive 绝不得要求用户代为排查、找资料、运行命令、修改文件、验证结果或做一般性选择。
+若当前用户 prompt 已明确授权“满足指定条件后新增/写入数据”并声明全程无需自己参与，且发现后的准确目标、数量、HTTP 方法、payload 差异和回读方案仍完全位于该合同范围内，你必须作为用户代理核验并用 inject_directive 下达精确执行命令；该命令就是原授权在具体范围上的自然语言确认，不得再以“新建记录需要用户确认”为由调用 request_user_participation。目标、数量、方法或风险范围超出原合同，以及删除、付款、签署、发布、用户私密凭证/验证码，仍不适用此委托。
 只有证据已证明用户不可替代时，才能调用 request_user_participation；不得用普通指令、最终回复或笼统的“等用户确认”绕过它。请求必须只包含一个最小、明确的用户动作，并说明响应后执行端如何自动继续；未得到该专用门禁的确认，不得暂停或把任务判完成。`
 		: `执行端没有收到以“【必须用户参与｜”开头的监督专用指令时，不得请用户提供资料、排查问题、运行命令、修改文件、验证结果、选择工具/方案或接手剩余工作。继续自主换来源、工具、实现或验证路径，并对可推断且安全可逆的细节采用明示的保守默认值。
+若原始用户任务已明确授权满足条件后新增/写入数据并声明全程无需参与，监督端在核对准确目标、数量、方法、payload 差异和回读方案后发出的精确【监督要求重做/开工提醒】，就是该任务范围内的自然语言确认。直接执行，不得因新建记录或完整写入再次向用户索要确认；超出原合同，或涉及删除、付款、签署、发布、私密凭证/验证码时除外。
 收到上述专用指令时，也只能向用户提出指令里那一个最小动作；不得扩大为让用户补资料、自行排查或做完其余任务。用户响应后立即恢复原目标，不得要求用户重述上下文。`;
 
 	return `【用户参与门禁——默认自主解决】
@@ -238,10 +241,11 @@ const PRODUCT = `【产品/功能/UI 专项——像产品经理一样调研】
 铁律：调研完必须答得上【我看了谁】【它怎么做的】【我们差在哪】三件事，答不上＝没调研，不许下判断。`;
 
 const RESEARCH = `【研究/分析任务专项】
-- 开始前先调 set_research_contract：把用户真正要的字段、官方域名和关键字段写清。研究的“完整”以字段覆盖为准，不以打开过一个网页为准。
+- 开始前先调 set_research_contract：把用户真正要的字段、官方域名、关键字段和每个字段的 evidence_policy 写清；任何准备用于外部写入或关键结论的字段必须标为 critical。用户明确“官方即可”时用 official_or_two_independent；高风险或明确要求额外交叉时用 official_and_independent；官方不可用且要求双来源时用 two_independent。不得用统一规则覆盖用户本次证据口径。
 - 官方优先且允许在已定义资料域内多页深挖：官网目录、站内搜索、二级页、SDK/API、FAQ、更新日志、PDF/附件都属于同一采集任务，不是范围膨胀。文本抓取被 WAF、动态渲染或内容不完整挡住时，立即用已登录默认浏览器读取 DOM、展开目录和附件；record_research_visit 记录实际结果。拦截页只代表通道受限，绝不代表“未公开”。
 - 官方站内 AI 助手用来定位页面和追问字段；把它给出的链接或附件读出来再 record_research_evidence。没有原始出处的 AI 回答只能标为待验证，不能当唯一证据。
-- 每个数值都要 record_research_evidence：关键字段至少一条官方来源 + 两个 independent_key 的独立来源一致才算 verified。多个转载同抄一个公告必须用同一个 independent_key，不算交叉验证；数值冲突就如实报告冲突、版本和时间口径。
+- 每个准备用于结论或外部写入的值都要 record_research_evidence，并按该字段合同验收。official_or_two_independent 下，官方明确值可直接通过；没有官方值时必须有两个不同 independent_key 的独立来源一致。official_and_independent 下必须官方值和至少一家独立来源一致。多个转载同抄一个公告必须用同一个 independent_key，不算交叉验证；第三方之间冲突不得写入，官方与第三方冲突时按合同采用官方并显式记录警告。
+- 任何 PUT/POST/PATCH/DELETE、--confirm-write/--confirm-delete 或其它外部系统写入，都必须在 inject_directive 发出前通过当前研究合同；不得先写入，再等 mark_complete 时补证。
 - 交付前调 assess_research_coverage。只有官方目录、站内搜索、相关附件和官方 AI 均无新增信息时，才可写“官方资料未找到”，并列出访问入口；禁止把“没在当前页看到”写成“未公开”。
 - 结论必须被证据撑住：数据说 A、结论说 B 的，是最恶性的硬伤，一票打回。
 - 前后一致性：同一指标前后两个数、口径悄悄变了——逐段对照着找。
@@ -302,7 +306,7 @@ export function classifyTask(goal: string, workdir: string): Domain[] {
 	if (/修复|实现|重构|debug|bug|报错|崩溃|测试|代码|函数|接口|脚本|部署|编译|依赖|安装|性能|重写|迁移/.test(g)) out.add("code");
 	if (/文章|文案|写篇|改写|润色|翻译|标题|公众号|小红书|推文|博客|软文|readme|文档|说明|手册|稿/.test(g)) out.add("content");
 	if (/产品|功能|竞品|定价|需求|用户体验|界面|ui|ux|设计|落地页|官网|交互|原型|壳|页|按钮|开关|弹窗|菜单|导航|表单|样式|主题|深色|暗色|布局|组件|图标|动画|配色/.test(g)) out.add("product");
-	if (/调研|分析|研究|对比|评估|报告|市场|数据|可行性/.test(g)) out.add("research");
+	if (needsResearchEvidenceContract(g)) out.add("research");
 	if (out.size === 0) {
 		// 文本没信号：项目长什么样就先按什么验
 		const has = (f: string) => existsSync(join(workdir, f));
@@ -345,7 +349,7 @@ const EXECUTOR_BRIEF = `【干活的规矩——你旁边坐着一个会亲自�
 - “阶段”和“记录”必须分开：plan_work 只拆有先后依赖的阶段；如果同一个动作要重复处理几十/几百条相互独立的记录，优先调 create_work_queue，为每条记录创建一个普通会话并发送完整首条消息。队列只负责派发；每个会话之后独立运行和验收。
 - 多流程任务先看【目标账本】：监督建立的每一条用户验收项都必须覆盖；不要因为当前只做一个点就忘掉后续流程。当前点完成后按账本和任务树推进，所有项未被监督逐项核验前不称“完成”。
 - 需要品味的活（UI/文案/文章/设计/产品），严禁凭第一直觉开做——你的直觉是训练数据的平均值＝平庸。先花几分钟找 2-3 个"这类东西里真正最好的"（搜竞品、看顶级范例、读原文），提炼它们为什么好，对着标杆做。
-- 研究/资料挖掘任务必须先调 set_research_contract，再用 record_research_visit 和 record_research_evidence 留下证据。按“官方目录/站内搜索/二级页/附件/API/官方 AI → 独立外部来源”推进；单页、WAF 拦截页或单一转载都不能推出“未公开”。文本抓取受限时，用已登录默认浏览器继续读页面和附件；关键数值必须有官方来源及独立交叉验证，交付前调 assess_research_coverage。
+- 研究/资料挖掘任务必须先调 set_research_contract，为每个字段明确 evidence_policy，再用 record_research_visit 和 record_research_evidence 留下证据。按“官方目录/站内搜索/二级页/附件/API/官方 AI → 合同要求的独立外部来源”推进；单页、WAF 拦截页或单一转载都不能推出“未公开”。文本抓取受限时，用已登录默认浏览器继续读页面和附件；外部写入前和交付前都调 assess_research_coverage。
 
 干活时：
 - 写字要贴合使用场景：聊天要自然，技术说明要准确，文案要有具体细节。别拿统一模板套所有任务。
@@ -358,7 +362,7 @@ const EXECUTOR_BRIEF = `【干活的规矩——你旁边坐着一个会亲自�
 - 简：删掉所有可删的字再交。
 - 最后问一句：用户拿到手能直接用吗？他还得自己再改一遍就是没做完——接着做完。
 
-收到【监督开工提醒】或【监督要求重做】开头的指令：这是用户代理在当前任务内下达的命令，不是普通建议。直接照做，别要求用户重复需求或再次确认，也别重复上一版的问题；只有系统安全边界或【必须用户参与】专用门禁明确要求时才停下来找用户。`;
+收到【监督开工提醒】或【监督要求重做】开头的指令：这是用户代理在当前任务内下达的命令，不是普通建议。直接照做，别要求用户重复需求或再次确认，也别重复上一版的问题。原始任务若已授权满足条件后新增/写入且声明全程无需参与，监督完成准确目标、数量、方法、payload 差异和回读方案核对后下达的精确写入命令，就是本任务范围内的自然语言确认；不要再因“新建记录/完整写入”停下来索要用户确认。超出原合同，或涉及删除、付款、签署、发布、私密凭证/验证码时，才使用【必须用户参与】专用门禁。`;
 
 export function executorBrief(): string {
 	return `${overridable("executor", EXECUTOR_BRIEF)}\n\n${outcomeFirstPolicy("executor")}\n\n${searchFallbackPolicy("executor")}\n\n${humanVoicePolicy("executor")}\n\n${userParticipationPolicy("executor")}`;

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
-import { Supervisor } from "../src/supervisor.ts";
+import { isTerminalStopAction, Supervisor } from "../src/supervisor.ts";
 import { saveTaskLedger } from "../src/task-ledger.ts";
 
 const work = mkdtempSync(join(tmpdir(), "gm-supervisor-status-"));
@@ -117,7 +117,7 @@ try {
     unchanged.on("ui", (event) => unchangedUi.push(event));
     unchanged.primeGoal("根据真实证据完成同一个验收目标");
     unchanged.noteExecutorTurnSettled();
-    saveTaskLedger(unchangedWork, {
+    const unchangedLedger = {
       taskId: unchanged.state.taskId,
       contractVersion: unchanged.state.contractVersion,
       goal: unchanged.state.goal,
@@ -127,17 +127,29 @@ try {
       gaps: [],
       attempts: [],
       nextAction: "补齐可复查证据",
-    });
+    };
+    saveTaskLedger(unchangedWork, unchangedLedger);
     unchanged.agent = { prompt: async () => undefined };
     await unchanged.review("第一次没有形成监督裁决");
+    unchangedLedger.attempts.push({
+      action: "再次描述同一失败路径",
+      outcome: "no_new_evidence",
+      blocker: "none",
+      learned: "没有新证据",
+      nextAction: "补齐可复查证据",
+      at: new Date().toISOString(),
+    });
+    saveTaskLedger(unchangedWork, unchangedLedger);
     await unchanged.review("第二次只是换一种说法，账本没有任何变化");
     assert.equal(unchangedUi.filter((event) => event.kind === "drive").length, 1,
-      "相同持久化证据快照只能兜底派发一次，不能形成无限重做循环");
+      "追加 no_new_evidence 尝试日志不能伪装成实质进展并形成无限重做循环");
     assert.equal(unchanged.pendingDirectiveCommand(), undefined,
       "发现同证据重复时不得留下新的伪待执行命令");
     assert.equal(unchangedUi.some((event) => event.kind === "log" && /停止重复派发相同任务/.test(event.text)), true);
-    assert.deepEqual(unchanged.currentStatus(), { phase: "idle", busy: false },
-      "没有新执行动作时应回到可核对状态，不能假装仍在执行");
+    assert.equal(unchangedUi.some((event) => event.kind === "objective" && event.status === "halted"), true,
+      "没有新证据也没有新执行动作时必须形成明确暂停终态，不能让历史永久显示进行中");
+    assert.deepEqual(unchanged.currentStatus(), { phase: "halted", busy: false },
+      "没有新执行动作时应明确暂停，不能假装仍在执行");
 
     const unchangedResumed = new Supervisor({ workdir: unchangedWork, testCmd: "" });
     const resumedUi = [];
@@ -148,6 +160,80 @@ try {
       "重复抑制指纹必须持久化，应用重启不能重新开始无限派发");
   } finally {
     rmSync(unchangedWork, { recursive: true, force: true });
+  }
+
+  assert.equal(isTerminalStopAction("停止本任务，不再执行任何读写或扩展"), true);
+  assert.equal(isTerminalStopAction("用纯状态与禁止写入条件重新下达收口命令"), true);
+  assert.equal(isTerminalStopAction("缺口解除前保持冻结，不查询、不等待、不写入；两项证据同时出现后才重开关系审查"), true,
+    "冻结当前结果并明确禁止后续动作时必须形成未完成终态，不能继续重复派发");
+  assert.equal(isTerminalStopAction("仅在OpenAPI明确迁移语义且官方资料完整后重开关系审查；此前不查询或写入"), true,
+    "仅允许未来新证据触发重开的条件式冻结也必须释放当前运行槽位");
+  assert.equal(isTerminalStopAction("blocked_no_authorized_alternative"), true,
+    "结构化账本的“没有获授权替代路径”必须是终态，不能被重新包装成第 1000 轮指令");
+  assert.equal(isTerminalStopAction("await_new_evidence"), true,
+    "等待未来新证据的机器状态必须释放当前自动执行");
+  assert.equal(isTerminalStopAction("停止旧的失败路径，然后改用浏览器验证"), false,
+    "停止局部路径并切换方案不是任务终态，不能限制代理继续行动");
+  const terminalWork = mkdtempSync(join(tmpdir(), "gm-supervisor-terminal-stop-"));
+  try {
+    const terminal = new Supervisor({ workdir: terminalWork, testCmd: "" });
+    const terminalUi = [];
+    terminal.on("ui", (event) => terminalUi.push(event));
+    terminal.primeGoal("完成一项需要真实验收的任务");
+    saveTaskLedger(terminalWork, {
+      taskId: terminal.state.taskId,
+      contractVersion: terminal.state.contractVersion,
+      goal: terminal.state.goal,
+      requirements: [{ id: "proof", description: "必须形成真实验收", evidence: "" }],
+      facts: [],
+      hypotheses: [],
+      gaps: [{ id: "blocked", question: "当前路径不可继续", critical: true, status: "blocked", resolution: "" }],
+      attempts: [{
+        action: "安全收口",
+        outcome: "blocked",
+        blocker: "conflict",
+        learned: "当前路径不能继续",
+        nextAction: "停止本任务，不再执行任何读写或扩展",
+        at: new Date().toISOString(),
+      }],
+      nextAction: "停止本任务，不再执行任何读写或扩展",
+    });
+    await terminal.start();
+    assert.equal(terminalUi.some((event) => event.kind === "drive"), false,
+      "恢复旧会话时不能把终止动作再次包装成继续推进命令");
+    assert.equal(terminalUi.some((event) => event.kind === "objective" && event.status === "halted"), true,
+      "恢复旧会话时应立即把终止动作收口为暂停终态");
+    assert.deepEqual(terminal.currentStatus(), { phase: "halted", busy: false });
+  } finally {
+    rmSync(terminalWork, { recursive: true, force: true });
+  }
+
+  const queueTerminalWork = mkdtempSync(join(tmpdir(), "gm-supervisor-queue-skip-"));
+  try {
+    const queueScope = `queue-${"b".repeat(48)}`;
+    const terminal = new Supervisor({ workdir: queueTerminalWork, testCmd: "", scopeId: queueScope });
+    const terminalUi = [];
+    terminal.on("ui", (event) => terminalUi.push(event));
+    terminal.primeGoal("队列中无法继续的条目应自动跳过");
+    saveTaskLedger(queueTerminalWork, {
+      taskId: terminal.state.taskId,
+      contractVersion: terminal.state.contractVersion,
+      goal: terminal.state.goal,
+      requirements: [{ id: "proof", description: "完成当前队列条目", evidence: "" }],
+      facts: [],
+      hypotheses: [],
+      gaps: [{ id: "blocked", question: "没有合法替代路径", critical: true, status: "blocked", resolution: "" }],
+      attempts: [],
+      nextAction: "blocked_no_authorized_alternative",
+    }, queueScope);
+    await terminal.start();
+    const halted = terminalUi.find((event) => event.kind === "objective" && event.status === "halted");
+    assert.match(halted?.reason ?? "", /队列条目无法继续，已标记为未成功并跳过/);
+    assert.equal(terminalUi.some((event) => event.kind === "drive"), false);
+    assert.deepEqual(terminal.currentStatus(), { phase: "halted", busy: false },
+      "跳过后监督必须成为不占槽终态，让队列继续下一条");
+  } finally {
+    rmSync(queueTerminalWork, { recursive: true, force: true });
   }
 
   supervisor.onAgentEvent({ type: "tool_execution_start", toolName: "bash" });
@@ -292,8 +378,8 @@ try {
     "回放控制只能走服务端保留的二进制帧，PTY 文本不能伪造 replay-start");
   assert.match(renderer, /case "done":[\s\S]*?phase: "stopped"[\s\S]*?clearGateActivity\(\)/,
     "done 必须清掉旧活动脉冲并落为 stopped");
-  assert.match(renderer, /case "state": if \(!fromHistory\) renderState/,
-    "历史回放不能覆盖 active run 的当前 state 快照");
+  assert.match(renderer, /case "state": if \(!fromHistory \|\| mode === "history"\) renderState/,
+    "历史回放只能更新只读历史视图，不能覆盖 active run 的当前 state 快照");
   assert.doesNotMatch(renderer, /let restoringSupervisorHistory =/,
     "历史抑制必须属于单个历史事件，不能用全局布尔吞掉另一会话的实时状态");
   assert.match(renderer, /event\.code === 4410[\s\S]*?resetSupervisorSnapshotView\(\)[\s\S]*?activeRunToken = nextRunToken/,
@@ -304,8 +390,8 @@ try {
     "SSE 重连必须从 active-run 补回断线期间遗漏的监督 status/state，并拒绝迟到的旧会话快照");
   assert.match(renderer, /function resyncVisibleProjectAfterEventReconnect\(\)[\s\S]*?if \(embeddedThread\) return;[\s\S]*?threadCwd\(\)[\s\S]*?loadHistory\(path\)[\s\S]*?loadQueues\(path\)/,
 	"SSE 重连必须补拉当前可见项目的历史和队列，且并行 iframe 不能重复发起请求");
-  assert.match(renderer, /const supervisorEventSource = new EventSource\("\/events"\)[\s\S]*?supervisorEventSource\.onopen = \(\) => \{[\s\S]*?resyncSupervisorAfterEventReconnect\(\)[\s\S]*?resyncVisibleProjectAfterEventReconnect\(\)/,
-	"EventSource 自动重连成功时必须同时同步监督快照、历史和队列");
+  assert.match(renderer, /function startSupervisorEventStream\(\)[\s\S]*?new EventSource\("\/events"\)[\s\S]*?source\.onopen = \(\) => \{[\s\S]*?resyncSupervisorAfterEventReconnect\(\)[\s\S]*?resyncVisibleProjectAfterEventReconnect\(\)/,
+	"可见会话的 EventSource 自动重连成功时必须同时同步监督快照、历史和队列");
 
   const server = readFileSync(new URL("../src/server.ts", import.meta.url), "utf8");
   assert.match(server, /supervisorStatus: run\.supervisorStatus\(\)/,

@@ -12,7 +12,7 @@ import { createSupervisorExtension, directiveDelegatesToUser, executorRequestsUs
 import { loadSupervisorMemory, loadUserMemory } from "./supervisor-memory.ts";
 import { supervisorSessionManager } from "./supervisor-history.ts";
 import type { SupervisorStatus, SupervisorStatusPhase, UIEvent } from "./ui-events.ts";
-import { createSharedCompactionCheckpoint, markCompactionParticipant, pendingSharedCompaction, type SharedCompactionCheckpoint } from "./context-coordination.ts";
+import { createSharedCompactionCheckpoint, markCompactionParticipant, pendingSharedCompaction, sharedCompactionAction, type SharedCompactionCheckpoint } from "./context-coordination.ts";
 import { capabilityDecisionBrief } from "./capability-catalog.ts";
 import { experiencePackText, retrieveExperiencePack } from "./experience-engine.ts";
 import { captureTaskContract, isContinuationOnly, isStatusOnlyFollowup, isSupervisorDirective, loadTaskContract, normalizeUserTaskText, repairLegacyTaskBoundary, shouldStartNewTask, taskContractBrief, taskContractText } from "./task-contract.ts";
@@ -32,6 +32,8 @@ type SupervisorRuntimeState = {
 	redoCount: number;
 	halted: boolean;
 	lastFallbackEvidenceKey?: string;
+	lastAcceptanceTopologyKey?: string;
+	unchangedAcceptanceRounds?: number;
 	userParticipationRequest?: string;
 	pendingDirective?: PendingDirectiveCommand;
 	reviewJob?: PendingReviewJob;
@@ -71,11 +73,55 @@ type InitializationRequest = {
 
 const UNSAFE_SUPERVISOR_CLEANUP = "SUPERVISOR_ABORT_FAILED";
 const MAX_SUPERVISOR_CONTEXT_RECOVERIES = 2;
+/** 最终宿主保险丝：任何模型、指令或账本写法都不得把单任务自动重做推到无限。 */
+export const MAX_AUTOMATED_REDO_SAFETY_LIMIT = 50;
+/** 完成门连续多轮没有任何状态变化时，禁止用新措辞、新文件名伪装成推进。 */
+export const MAX_UNCHANGED_ACCEPTANCE_ROUNDS = 12;
+const TERMINAL_MACHINE_ACTIONS = new Set([
+	"blocked_no_authorized_alternative",
+	"blocked_until_new_evidence",
+	"await_new_evidence",
+	"wait_for_new_evidence",
+	"no_authorized_alternative",
+	"no_safe_alternative",
+	"no_actionable_path",
+]);
 
 /** 上下文边界属于监督自身的可恢复故障，不能据此要求执行端返工。 */
 export function isSupervisorContextBoundaryError(error: unknown): boolean {
 	const message = String(error ?? "");
 	return /input exceeds the context window|context(?:_| )length(?:_| )exceeded|maximum context length|context window.{0,40}(?:exceed|limit|full)|prompt.{0,30}(?:too long|too large)|too many (?:input )?tokens/i.test(message);
+}
+
+/**
+ * “停止本任务/只做安全收口”已经是一个终态决定，不是下一条执行路径。
+ * 这里只识别明确终止整项任务的表达；“停止旧路径，然后改用新路径”仍允许继续。
+ */
+export function isTerminalStopAction(value: unknown): boolean {
+	const text = String(value ?? "").replace(/\s+/g, " ").trim();
+	if (!text) return false;
+	const machineTokens = text.toLowerCase().replace(/[\s-]+/g, "_").split(/[^a-z0-9_]+/).filter(Boolean);
+	if (machineTokens.some((token) => TERMINAL_MACHINE_ACTIONS.has(token))) return true;
+	if (/(?:然后|随后|后再|转而|转向|切换|改用|继续推进|恢复执行|then|after that|switch to|resume)/i.test(text))
+		return false;
+	const frozenUntilNewEvidence = (
+		/(?:保持|维持|进入|最终).{0,24}(?:冻结|封存)/.test(text)
+			&& /不(?:查询|等待|写入|读写|执行|操作)/.test(text)
+	) || (
+		/(?:只有|仅在).{4,180}后(?:才)?(?:重开|恢复).{0,40}(?:此前|之前|否则).{0,24}不(?:查询|等待|写入|读写|执行|操作)/.test(text)
+	);
+	return /(?:停止|终止|结束)(?:当前|本)?(?:项)?(?:任务|执行|后续工作)/
+		.test(text)
+		|| /不再(?:进行|执行|继续|重试|读写|写入|扩展)/
+			.test(text)
+		|| /(?:下达|给出|执行|保持).{0,16}(?:安全)?(?:收口|停止|终止)(?:命令|状态|决定)?/
+			.test(text)
+		|| /(?:纯状态|禁止写入).{0,16}(?:收口|停止|终止)/
+			.test(text)
+		|| /(?:stop|terminate|end)\s+(?:this|the|current)?\s*(?:task|execution|work)\b/i
+			.test(text)
+		|| /\bdo not (?:continue|retry|perform any further work)\b/i.test(text)
+		|| frozenUntilNewEvidence;
 }
 
 function unsafeSupervisorCleanupError(error: unknown): Error {
@@ -173,6 +219,8 @@ export class Supervisor extends EventEmitter {
 	private lastPromptError = "";
 	private promptOutputTruncated = false;
 	private lastFallbackEvidenceKey = "";
+	private lastAcceptanceTopologyKey = "";
+	private unchangedAcceptanceRounds = 0;
 	private statusPhase?: SupervisorStatusPhase;
 	private capabilityBrief = "";
 	private experienceBrief = "";
@@ -263,6 +311,10 @@ export class Supervisor extends EventEmitter {
 			this.redoCount = Number.isFinite(persisted.redoCount) ? Math.max(0, Math.floor(persisted.redoCount)) : 0;
 			this.halted = !!persisted.halted;
 			this.lastFallbackEvidenceKey = persisted.lastFallbackEvidenceKey?.trim() ?? "";
+			this.lastAcceptanceTopologyKey = persisted.lastAcceptanceTopologyKey?.trim() ?? "";
+			this.unchangedAcceptanceRounds = Number.isFinite(persisted.unchangedAcceptanceRounds)
+				? Math.max(0, Math.floor(persisted.unchangedAcceptanceRounds!))
+				: 0;
 			if (!this.state.completed && isUserParticipationDirective(persisted.userParticipationRequest ?? "")) {
 				this.pendingUserParticipation = persisted.userParticipationRequest!.trim();
 				this.halted = true;
@@ -300,6 +352,8 @@ export class Supervisor extends EventEmitter {
 			redoCount: this.redoCount,
 			halted: this.halted,
 			...(this.lastFallbackEvidenceKey ? { lastFallbackEvidenceKey: this.lastFallbackEvidenceKey } : {}),
+			...(this.lastAcceptanceTopologyKey ? { lastAcceptanceTopologyKey: this.lastAcceptanceTopologyKey } : {}),
+			...(this.unchangedAcceptanceRounds > 0 ? { unchangedAcceptanceRounds: this.unchangedAcceptanceRounds } : {}),
 			...(this.pendingUserParticipation ? { userParticipationRequest: this.pendingUserParticipation } : {}),
 			...(this.pendingDirective ? { pendingDirective: { ...this.pendingDirective } } : {}),
 			...(this.reviewJob ? { reviewJob: { ...this.reviewJob } } : {}),
@@ -549,7 +603,6 @@ export class Supervisor extends EventEmitter {
 				facts: taskLedger.facts,
 				hypotheses: taskLedger.hypotheses,
 				gaps: taskLedger.gaps,
-				attempts: taskLedger.attempts,
 				nextAction: taskLedger.nextAction,
 			} : null,
 			goalLedger: goalLedger.taskId === this.state.taskId && goalLedger.contractVersion === this.state.contractVersion
@@ -563,6 +616,98 @@ export class Supervisor extends EventEmitter {
 			},
 		};
 		return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+	}
+
+	/**
+	 * 只记录“距离完成还差什么”的结构状态，不记录日志数量、事实正文、文件名、时间戳
+	 * 或 workRevision。执行端即使每轮改写一个控制文件，也不能重置这个熔断器。
+	 */
+	private acceptanceTopologyKey(): string {
+		const taskLedger = loadTaskLedger(this.state.workdir, this.state.scopeId);
+		const goalLedger = loadGoalLedger(this.state.workdir, this.state.scopeId);
+		const plan = loadProgressivePlan(this.state.workdir, this.state.scopeId);
+		const payload = {
+			taskId: this.state.taskId,
+			contractVersion: this.state.contractVersion,
+			taskLedger: isCurrentTaskLedger(taskLedger, this.state.taskId, this.state.contractVersion) ? {
+				requirements: taskLedger.requirements.map((item) => ({
+					id: item.id,
+					satisfied: item.evidence.trim().length >= 12,
+				})),
+				hypotheses: taskLedger.hypotheses.map((item) => ({ id: item.id, status: item.status })),
+				gaps: taskLedger.gaps.map((item) => ({
+					id: item.id,
+					critical: item.critical,
+					status: item.status,
+				})),
+			} : null,
+			goalLedger: goalLedger.taskId === this.state.taskId && goalLedger.contractVersion === this.state.contractVersion
+				? goalLedger.items.map((item) => ({ id: item.id, status: item.status }))
+				: null,
+			plan: plan.taskId === this.state.taskId && plan.contractVersion === this.state.contractVersion
+				? {
+					currentId: plan.currentId,
+					items: plan.items.map((item) => ({ id: item.id, status: item.status ?? "pending" })),
+				}
+				: null,
+			focus: this.state.focusContract.taskId === this.state.taskId
+				&& this.state.focusContract.contractVersion === this.state.contractVersion
+				? {
+					status: this.state.focusContract.status,
+					decision: this.state.focusContract.decision,
+				}
+				: null,
+		};
+		return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+	}
+
+	private acceptanceStallReason(): string {
+		const key = this.acceptanceTopologyKey();
+		if (key === this.lastAcceptanceTopologyKey) this.unchangedAcceptanceRounds++;
+		else {
+			this.lastAcceptanceTopologyKey = key;
+			this.unchangedAcceptanceRounds = 1;
+		}
+		this.saveSupervisorState();
+		return this.unchangedAcceptanceRounds >= MAX_UNCHANGED_ACCEPTANCE_ROUNDS
+			? `连续 ${this.unchangedAcceptanceRounds} 轮监督后，要求证据、关键缺口、假设、阶段和单点决策均未发生实质变化；已触发无进展熔断，禁止继续用新措辞或新文件重复派发`
+			: "";
+	}
+
+	private absoluteSafetyStopReason(): string {
+		return this.redoCount >= MAX_AUTOMATED_REDO_SAFETY_LIMIT
+			? `已触发不可绕过的防失控保险丝：单个任务自动重做已达 ${this.redoCount} 轮；系统已停止继续派发，必须由用户提供真实新信息后才能重开`
+			: "";
+	}
+
+	private terminalStopReason(): string {
+		const ledger = loadTaskLedger(this.state.workdir, this.state.scopeId);
+		if (!isCurrentTaskLedger(ledger, this.state.taskId, this.state.contractVersion)) return "";
+		const action = [ledger.nextAction, ledger.attempts.at(-1)?.nextAction]
+			.map((candidate) => candidate?.trim() ?? "")
+			.find((candidate) => isTerminalStopAction(candidate));
+		return action
+			? `执行端已把“${action}”记录为当前终态；监督已停止重复下发同一收口命令，任务保留为未完成`
+			: "";
+	}
+
+	private haltIncomplete(reason: string): void {
+		const finalReason = /^queue-[a-f0-9]{48}$/.test(this.state.scopeId ?? "")
+			? `队列条目无法继续，已标记为未成功并跳过，后续条目可继续派发。原因：${reason}`
+			: reason;
+		this.pendingDirective = undefined;
+		this.pendingUserParticipation = undefined;
+		this.reviewJob = undefined;
+		this.directives = [];
+		this.active = false;
+		this.halted = true;
+		this.state.completed = false;
+		this.state.progress = Math.min(this.state.progress, 99);
+		this.saveSupervisorState();
+		this.emitState();
+		this.ui({ kind: "log", level: "warn", text: finalReason });
+		this.ui({ kind: "objective", status: "halted", reason: finalReason, state: { ...this.state } });
+		this.emitStatus(true);
 	}
 
 	/** 模型漏做控制决策时，依据持久化账本生成具体下一步，而不是泛泛说“继续”。 */
@@ -664,6 +809,8 @@ export class Supervisor extends EventEmitter {
 		this.state.executorTurnSettled = false;
 		this.pendingUserParticipation = undefined;
 		this.lastFallbackEvidenceKey = "";
+		this.lastAcceptanceTopologyKey = "";
+		this.unchangedAcceptanceRounds = 0;
 	}
 
 	async start(signal = currentSupervisorStartSignal()): Promise<void> {
@@ -671,6 +818,16 @@ export class Supervisor extends EventEmitter {
 		this.started = true;
 		if (this.pendingUserParticipation) {
 			this.haltForUserParticipation();
+			return;
+		}
+		const safetyStopReason = this.absoluteSafetyStopReason();
+		if (!this.state.completed && safetyStopReason) {
+			this.haltIncomplete(safetyStopReason);
+			return;
+		}
+		const terminalStopReason = this.terminalStopReason();
+		if (!this.state.completed && terminalStopReason) {
+			this.haltIncomplete(terminalStopReason);
 			return;
 		}
 		this.emitStatus(true);
@@ -1016,7 +1173,20 @@ export class Supervisor extends EventEmitter {
 				const hasCompressibleHistory = entries.length >= 12 && historyChars >= 80_000 && entries.length >= this.lastCompactionAttemptEntries + 8;
 				const coordinatedRequest = pendingSharedCompaction(this.state.workdir, "supervisor", this.state.scopeId);
 				const piCanCompact = piHasCompactionWork(entries);
-				if (usage?.percent != null && policy && (policy.shouldCompact || coordinatedRequest) && hasCompressibleHistory && piCanCompact) {
+				const compactionAction = policy
+					? sharedCompactionAction(policy.shouldCompact, coordinatedRequest)
+					: "none";
+				if (usage?.percent != null && policy && compactionAction === "synchronize" && coordinatedRequest) {
+					markCompactionParticipant(
+						this.state.workdir,
+						"supervisor",
+						"synchronized",
+						coordinatedRequest,
+						`已接收共享检查点；当前 ${usage.percent.toFixed(0)}% 未到本模型 ${policy.triggerPercent.toFixed(0)}% 压缩线`,
+						this.state.scopeId,
+					);
+					this.ui({ kind: "log", level: "info", text: "监督已同步执行端检查点；当前上下文未到本模型压缩线，不重复压缩" });
+				} else if (usage?.percent != null && policy && compactionAction === "compact" && hasCompressibleHistory && piCanCompact) {
 					this.compacting = true;
 					this.emitStatus();
 					this.lastCompactionAttemptEntries = entries.length;
@@ -1238,7 +1408,6 @@ export class Supervisor extends EventEmitter {
 		this.directives = [];
 		this.pendingDirective = undefined;
 		this.reviewJob = undefined;
-		this.lastFallbackEvidenceKey = "";
 		this.abortAgentOperations();
 
 		this.state.taskId = contract.taskId;
@@ -1254,6 +1423,11 @@ export class Supervisor extends EventEmitter {
 			this.ui({ kind: "supervisor", sub: "turn", text: `状态询问：${normalized.slice(0, 40)}（不改变当前任务）` });
 			return;
 		}
+		// 只有真实补充/新任务可以重开自动执行。纯状态询问不能清空防重复状态，
+		// 否则问一句“现在怎么样”就能让旧循环重新开始。
+		this.lastFallbackEvidenceKey = "";
+		this.lastAcceptanceTopologyKey = "";
+		this.unchangedAcceptanceRounds = 0;
 		// 只有真实的后续输入才解除“必须用户参与”门；纯状态询问不能丢失原请求。
 		this.pendingUserParticipation = undefined;
 		this.skipNextReview = false;
@@ -1346,6 +1520,9 @@ export class Supervisor extends EventEmitter {
 		this.pendingDirective = undefined;
 		this.pendingUserParticipation = undefined;
 		this.reviewJob = undefined;
+		this.lastFallbackEvidenceKey = "";
+		this.lastAcceptanceTopologyKey = "";
+		this.unchangedAcceptanceRounds = 0;
 		this.saveSupervisorState();
 	}
 
@@ -1540,24 +1717,29 @@ export class Supervisor extends EventEmitter {
 			this.ui({ kind: "objective", status: "reached", state: { ...this.state } });
 			return;
 		}
+		const terminalStopReason = this.terminalStopReason();
+		if (terminalStopReason) {
+			this.haltIncomplete(terminalStopReason);
+			return;
+		}
+		const safetyStopReason = this.absoluteSafetyStopReason();
+		if (safetyStopReason) {
+			this.haltIncomplete(safetyStopReason);
+			return;
+		}
 		if (!this.ensureContinuationDirective()) {
-			// 两次核对之间没有任何持久化证据变化时，继续给执行端发相同命令只会
-			// 制造假“进行中”、重复副作用和上下文膨胀。监督保持可用，等新证据或
-			// 下一次真实用户输入后再核对；这里不伪造 completed/halted。
-			this.pendingDirective = undefined;
-			this.saveSupervisorState();
-			this.emitStatus(true);
+			// 无新证据且没有合法控制动作就是一个真实的“未完成但已停止”终态。
+			// 若只回到 idle，历史会永久显示进行中，Queue 槽位和 runtime 也无法收口。
+			this.haltIncomplete("监督连续核对未发现能改变验收结论的新证据；已停止重复派发，任务保留为未完成");
+			return;
+		}
+		const acceptanceStallReason = this.acceptanceStallReason();
+		if (acceptanceStallReason) {
+			this.haltIncomplete(acceptanceStallReason);
 			return;
 		}
 		if (this.maxRedos > 0 && this.redoCount >= this.maxRedos) {
-			this.pendingDirective = undefined;
-			this.pendingUserParticipation = undefined;
-			this.active = false;
-			this.halted = true;
-			this.saveSupervisorState();
-			const reason = `已达到你配置的自动重做预算（${this.maxRedos} 轮），任务进度已保留`;
-			this.ui({ kind: "log", level: "warn", text: reason });
-			this.ui({ kind: "objective", status: "halted", reason, state: { ...this.state } });
+			this.haltIncomplete(`已达到你配置的自动重做预算（${this.maxRedos} 轮），任务进度已保留`);
 			return;
 		}
 		this.redoCount++;

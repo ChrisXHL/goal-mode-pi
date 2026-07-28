@@ -60,6 +60,28 @@ assert.equal(waits.at(-1).delayMs, 2, "5xx/network/socket 应采用较短退避"
 await waitFor(() => retries.length === 4, "503 恢复未执行");
 
 recovery.reset();
+const waitsBeforeNormalOutput = waits.length;
+assert.equal(
+  recovery.observeTerminal("已停止后续写入，保留失败信息，未重试失败请求。\nrecord_task_fact\n"),
+  false,
+  "执行端正常汇报中的“重试失败”不能被当成 Pi 最终失败",
+);
+assert.equal(
+  recovery.observeTerminal("当前压缩失败的旧日志仅供说明，任务仍由监督端继续核对。\n"),
+  false,
+  "自然语言中的“压缩失败”不能触发终端恢复",
+);
+assert.equal(waits.length, waitsBeforeNormalOutput, "普通任务输出不得创建恢复计时器");
+
+recovery.reset();
+assert.equal(
+  recovery.observeTerminal("Error: Retry failed after 2 attempts: an unclassified provider failure\n"),
+  false,
+  "PTY 中没有可证明网络根因的 unknown 最终失败不得终止会话",
+);
+assert.equal(waits.length, waitsBeforeNormalOutput);
+
+recovery.reset();
 assert.equal(recovery.observeError(new Error("TLS handshake timeout")), true);
 assert.equal(waits.at(-1).category, "transient");
 await waitFor(() => retries.length === 5, "结构化 TLS 错误恢复未执行");

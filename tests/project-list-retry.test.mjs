@@ -27,8 +27,8 @@ assert.match(server, /await loadLiveRuntime\(\)/, "只有进入 websocket 会话
 assert.match(server, /automaticSessionTitle\(t\)/, "首条用户输入必须立即命名会话");
 assert.match(server, /includeEmptySessions/, "无输入会话不应作为普通历史展示");
 assert.match(js, /function onHistoryChanged\(cwd\)/, "历史刷新必须有独立快速通道");
-assert.match(js, /function onHistoryChanged\(cwd\) \{\s*if \(embeddedThread\) return;/,
-  "并行 iframe 不得重复处理全局历史事件");
+assert.match(js, /function onHistoryChanged\(cwd\) \{\s*if \(embeddedThread\) \{[\s\S]*?postMessage\(\{ type: "thread-history-changed", cwd \}[\s\S]*?return;/,
+  "并行 iframe 不得自己重复读取历史，但必须把完成事件转交父页面");
 assert.match(js, /const visibleCwd = threadCwd\(\);[\s\S]*?cwd !== current && cwd !== visibleCwd/,
   "当前可见的并行会话项目不能因为主页面 current 不同而丢失首条历史事件");
 assert.doesNotMatch(js.slice(js.indexOf("function onHistoryChanged"), js.indexOf("function openHistoryItem")), /loadProjects\(/, "历史变更不能先等待项目列表请求");
