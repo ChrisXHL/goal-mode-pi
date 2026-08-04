@@ -1,4 +1,5 @@
 import { QueueStore } from "./queue-store.ts";
+import { QUEUE_DISPATCH_CONCURRENCY_MAX } from "./queue-limits.ts";
 import type { TaskContract } from "./task-contract.ts";
 import type { QueueItemInput } from "./queue-types.ts";
 import { assertReliableTerminalMessageSize } from "./terminal-input-protocol.ts";
@@ -68,7 +69,7 @@ export function queueMessagesFromTask(task: TaskContract, spec: AgentQueueSpec):
 export function createAgentQueue(cwd: string, task: TaskContract, spec: AgentQueueSpec): QueueStore {
 	const messages = queueMessagesFromTask(task, spec);
 	const dispatchConcurrency = (spec.parallelEnabled ?? true)
-		? Math.max(2, Math.min(4, Math.floor(spec.concurrency ?? 2)))
+		? Math.max(2, Math.min(QUEUE_DISPATCH_CONCURRENCY_MAX, Math.floor(spec.concurrency ?? 2)))
 		: 1;
 	return QueueStore.create(cwd, messages, {
 		title: spec.title.trim() || primaryTitle(task),

@@ -9,6 +9,7 @@ import { captureTaskContract, isContinuationOnly, isSupervisorDirective, loadTas
 import { loadProgressivePlan, needsWorkBreakdown, progressivePlanBrief, saveProgressivePlan, validateWorkPlan, type WorkItem } from "./progressive-plan.ts";
 import { loadGoalLedger, needsGoalLedger, saveGoalLedger, validateGoalLedger, type GoalLedgerItem } from "./goal-ledger.ts";
 import { loadState } from "./state.ts";
+import { QUEUE_DISPATCH_CONCURRENCY_MAX, QUEUE_DISPATCH_CONCURRENCY_MIN } from "./queue-limits.ts";
 import { isCurrentTaskLedger, loadTaskLedger, saveTaskLedger, validateRequirements, type AttemptOutcome, type BlockerKind, type EvidenceKind, type GapStatus } from "./task-ledger.ts";
 import { freezeProblem, isProductTask, loadProductRequirements, saveProductRequirements, validateProductRequirements, type ProductRequirement } from "./product-requirement-ledger.ts";
 // Pi 没有从包根导出这个预检，但 ctx.compact 内部正是用它判断是否有可摘要内容。
@@ -554,7 +555,7 @@ export default function thinkingChainExtension(pi: ExtensionAPI): void {
 				payload_json: Type.String({ description: "当前记录完整输入的 JSON object 字符串" }),
 			}), { minItems: 1, maxItems: 10000 }),
 			parallel_enabled: Type.Optional(Type.Boolean({ description: "是否并发创建普通会话；默认开启且并发数为 2，只有显式设为 false 才串行创建" })),
-			concurrency: Type.Optional(Type.Number({ minimum: 1, maximum: 4, description: "并发会话数，默认为 2；parallel_enabled=false 时固定为 1" })),
+			concurrency: Type.Optional(Type.Number({ minimum: QUEUE_DISPATCH_CONCURRENCY_MIN, maximum: QUEUE_DISPATCH_CONCURRENCY_MAX, description: "并发会话数，默认为 2，最高 10；parallel_enabled=false 时固定为 1" })),
 			start_immediately: Type.Optional(Type.Boolean({ description: "应用服务在线时立即开始创建会话；否则保留为待派发" })),
 		}),
 		execute: async (_id, p) => {

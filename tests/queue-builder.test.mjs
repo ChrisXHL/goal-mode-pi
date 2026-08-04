@@ -22,7 +22,7 @@ const spec = {
     { sourceKey: "robot-b", payload: { id: "robot-b", fields: { name: "B" } } },
   ],
   parallelEnabled: true,
-  concurrency: 4,
+  concurrency: 10,
 };
 
 const messages = queueMessagesFromTask(task, spec);
@@ -40,7 +40,7 @@ try {
   const store = createAgentQueue(cwd, task, spec);
   const snapshot = store.getSnapshot();
   assert.equal(snapshot.items.length, 2);
-  assert.equal(snapshot.dispatchConcurrency, 4);
+  assert.equal(snapshot.dispatchConcurrency, 10);
   assert.equal(store.readItemMessage(snapshot.items[0].id), messages[0].message);
 
   const defaultParallel = createAgentQueue(cwd, task, {
@@ -56,7 +56,7 @@ try {
     ...spec,
     title: "显式串行队列",
     parallelEnabled: false,
-    concurrency: 4,
+    concurrency: 10,
   });
   assert.equal(explicitSerial.getSnapshot().dispatchConcurrency, 1,
     "只有显式 parallelEnabled=false 时才应串行创建会话");

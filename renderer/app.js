@@ -1246,12 +1246,19 @@ function renderSidebar() {
     fresh.setAttribute("aria-label", `${p.name}：新建会话`);
     fresh.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L9 17l-4 1 1-4Z"/></svg>';
     fresh.onclick = (ev) => { ev.stopPropagation(); requestThread(p.path, "", { forceNew: true }); };
+    const clear = document.createElement("button");
+    clear.className = "pn-clear";
+    clear.type = "button";
+    clear.title = "清空该项目历史";
+    clear.setAttribute("aria-label", `${p.name}：清空历史`);
+    clear.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M9 9l6 6"/><path d="m15 9-6 6"/></svg>';
+    clear.onclick = (ev) => { ev.stopPropagation(); void clearProjectHistory(p.path, p.name, clear); };
     const rm = document.createElement("span");
     rm.className = "pn-remove";
     rm.textContent = "×";
     rm.title = "从列表移除（不删项目文件）";
     rm.onclick = (ev) => { ev.stopPropagation(); removeProject(p.path); };
-    h.append(nm, fresh, rm);
+    h.append(nm, fresh, clear, rm);
     g.appendChild(h);
     // 项目下嵌套历史
     const hist = p.history || [];
@@ -2285,6 +2292,44 @@ async function removeProject(path) {
     renderSidebar();
   } catch {}
 }
+async function clearProjectHistory(path, name, button) {
+  const confirmed = window.confirm(
+    `确定清空“${name || path.split("/").pop()}”的全部历史记录吗？\n\n`
+    + "会话文本、监督记录和运行痕迹会从磁盘删除；项目源码、队列和会话产出文件会保留。此操作不可撤销。"
+  );
+  if (!confirmed) return;
+  const originalText = button?.textContent;
+  if (button) { button.disabled = true; if (button.id === "clearHistoryBtn") button.textContent = "清空中…"; }
+  try {
+    const r = await fetch("/history/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cwd: path }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error || `清空失败 ${r.status}`);
+    const project = projects.find((item) => item.path === path);
+    if (project) project.history = [];
+    sidebarHistoryLimits.delete(path);
+    homeHistoryLimits.delete(path);
+    historyRequestVersion.set(path, (historyRequestVersion.get(path) || 0) + 1);
+    for (const frame of [...document.querySelectorAll(".thread-frame")]) {
+      if (frame.dataset.cwd === path) frame.remove();
+    }
+    if (activeThreadView !== "main" && !$(activeThreadView)) activateThreadView("main");
+    if (current === path && mode) stopRun();
+    renderSidebar();
+    if (current === path) showHome(path);
+    window.alert(`已清空 ${Number(body.clearedSessions || 0)} 个会话的历史记录。项目文件、会话产出和队列均已保留。`);
+  } catch (error) {
+    window.alert(error instanceof Error ? error.message : String(error));
+  } finally {
+    if (button?.isConnected) {
+      button.disabled = false;
+      if (button.id === "clearHistoryBtn") button.textContent = originalText || "清空历史";
+    }
+  }
+}
 async function onAddProj() {
   if (window.gmapi?.pickFolder) {
     const p = await window.gmapi.pickFolder();
@@ -2775,6 +2820,10 @@ $("addProj").onclick = onAddProj;
 $("addPath").addEventListener("keydown", (e) => { if (e.key === "Enter") addProjectPath($("addPath").value.trim()); });
 $("btnLoop").onclick = startLoop;
 $("btnLive").onclick = startLive;
+$("clearHistoryBtn").onclick = () => {
+  const project = projects.find((item) => item.path === current);
+  if (current) void clearProjectHistory(current, project?.name || "", $("clearHistoryBtn"));
+};
 $("newQueueBtn").onclick = () => {
   $("queueCreate").hidden = !$("queueCreate").hidden;
   $("queueCreateError").textContent = "";

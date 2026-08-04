@@ -8,10 +8,11 @@ import { SessionWatch, visibleUserText } from "./session-watch.ts";
 import { readSupervisorHistory, SupervisorHistoryWriter } from "./supervisor-history.ts";
 import type { SupervisorStatus, UIEvent } from "./ui-events.ts";
 import type { LoopEvent } from "./loop.ts";
-import { parseTranscriptLines, readTranscriptPage, sessionFiles } from "./transcript.ts";
+import { clearTranscriptCacheForProject, parseTranscriptLines, readTranscriptPage, sessionFiles } from "./transcript.ts";
 import { sessionHasUserInteraction } from "./session-reuse.ts";
 import { automaticSessionTitle } from "./session-title.ts";
 import { archiveQueue, LegacyQueueError, listQueueIds, queueDeletionProblem, queueEditingProblem, QueueStore, queueStats } from "./queue-store.ts";
+import { assertQueueDispatchConcurrency } from "./queue-limits.ts";
 import { listQueueSkillOptions, queueMessagesFromPrompt, queueTitleFromInput } from "./queue-input.ts";
 import { spreadsheetToQueueRows } from "./queue-import.ts";
 import { canonicalProjectCwd } from "./project-path.ts";
@@ -33,6 +34,7 @@ import {
 	sessionStatusNotes,
 	type PersistedSessionStatus,
 } from "./session-termination-barrier.ts";
+import { clearProjectHistoryFiles, isSessionHistoryCleared } from "./project-history-storage.ts";
 
 /**
  * GUI 服务：
@@ -85,6 +87,7 @@ type ActiveLoop = {
 	runOnce(): Promise<unknown>;
 };
 let activeLoop: ActiveLoop | undefined;
+let activeLoopCwd = "";
 type ActiveRun = {
 	cwd: string;
 	sessionId: string;
@@ -198,7 +201,7 @@ const queueSessionOccupiesSlot = (cwd: string, sessionId: string): boolean | und
 			|| interrupted.pendingEditorInput
 			|| interrupted.pendingSupervisorReview
 		),
-	});
+	}) ?? (isSessionHistoryCleared(cwd, sessionId) ? false : undefined);
 };
 const currentRunStopIntent = (runToken: string): RunStopIntent | undefined => {
 	const intent = runStopIntents.get(runToken);
@@ -613,10 +616,7 @@ async function handleQueueRequest(req: IncomingMessage, res: ServerResponse, url
 				patch.title = title;
 			}
 			if (Object.hasOwn(actionBody, "dispatchConcurrency")) {
-				patch.dispatchConcurrency = Number(actionBody.dispatchConcurrency);
-				if (!Number.isInteger(patch.dispatchConcurrency) || patch.dispatchConcurrency < 1 || patch.dispatchConcurrency > 4) {
-					throw new Error("同时创建会话数必须是 1-4 的整数");
-				}
+				patch.dispatchConcurrency = assertQueueDispatchConcurrency(Number(actionBody.dispatchConcurrency));
 			}
 			const appendPrompt = Object.hasOwn(actionBody, "appendPrompt") ? String(actionBody.appendPrompt || "").trim() : "";
 			if (!Object.keys(patch).length && !appendPrompt) throw new Error("没有可保存的队列修改");
@@ -754,6 +754,31 @@ function projectList() {
 	// 首屏只需要项目名；历史在用户选中项目后才读，不能让一个长项目拖住整个应用启动。
 	return loadProjects().map((e) => ({ ...e, name: basename(e.path), exists: existsSync(e.path) }));
 }
+
+function projectHistoryClearProblem(cwd: string): string | undefined {
+	if (activeLoopCwd === cwd) return "这个项目的自驱动任务仍在运行，请先结束任务再清空历史";
+	if ([...activeRuns.values()].some((run) => run.cwd === cwd)) return "这个项目仍有执行中的会话，请先结束任务再清空历史";
+	if ([...initializingRuns.values()].some((run) => run.cwd === cwd)) return "这个项目仍有正在启动的会话，请稍后再清空历史";
+	if ([...sessionTerminationBarriers.values()].some((barrier) => barrier.cwd === cwd)) {
+		return "这个项目仍有尚未确认停止的会话，暂不能清空历史";
+	}
+	if (interruptedRuns.hasLiveProject(cwd)) return "这个项目仍有等待恢复的会话，暂不能清空历史";
+	const queueBusy = [...activeQueues.values()].some((coordinator) => {
+		const snapshot = coordinator.getSnapshot();
+		return snapshot.cwd === cwd
+			&& (snapshot.state === "dispatching" || snapshot.state === "cancelling"
+				|| snapshot.items.some((item) => item.status === "dispatching"));
+	});
+	if (queueBusy) return "这个项目的队列仍在派发会话，请先暂停队列再清空历史";
+	const queuePrefix = `${cwd}\0`;
+	if ([...queueCoordinatorFlights.keys()].some((key) => key.startsWith(queuePrefix))
+		|| [...queueRecoveries.keys()].some((key) => key.startsWith(queuePrefix))
+		|| projectQueueRecoveryFlights.has(cwd)) {
+		return "这个项目的队列状态正在核对，请稍后再清空历史";
+	}
+	return undefined;
+}
+
 /** 历史 = 解析该项目 loop-log.md 的分节（## <iso> <状态>\n目标：…\n- 笔记…）。✅=验过 ⚠=卡住 ○=没验完。 */
 function projectHistory(cwd: string, opts: { includeEmptySessions?: boolean } = {}) {
 	const f = join(cwd, ".goal-mode-pi", "loop-log.md");
@@ -852,6 +877,15 @@ function upsertSessionHistory(cwd: string, session: string, goal: string, status
 
 const sessionTitleCache = new Map<string, string>();
 
+function clearProjectHistoryCaches(cwd: string): void {
+	invalidateQueueSlotHistory(cwd);
+	clearTranscriptCacheForProject(cwd);
+	const prefix = `${cwd}\0`;
+	for (const key of [...sessionTitleCache.keys()]) {
+		if (key.startsWith(prefix)) sessionTitleCache.delete(key);
+	}
+}
+
 /** 标题从首条真实用户输入生成；空会话不缓存，下一次输入后仍可被自动命名。 */
 function readSessionTitle(cwd: string, id: string): string {
 	const key = `${cwd}\0${id}`;
@@ -937,6 +971,20 @@ const server = createServer((req, res) => {
 		const cwd = url.searchParams.get("cwd") || "";
 		if (!cwd || !existsSync(cwd)) return void res.writeHead(400).end("bad cwd");
 		res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(projectHistory(cwd)));
+		return;
+	}
+	if (url.pathname === "/history/clear" && req.method === "POST") {
+		void readJsonBody(req).then((body) => {
+			const cwd = assertProjectDir(String(body.cwd || ""));
+			const problem = projectHistoryClearProblem(cwd);
+			if (problem) return sendJson(res, 409, { error: problem });
+			const result = clearProjectHistoryFiles(cwd);
+			clearProjectHistoryCaches(cwd);
+			broadcast({ kind: "history-changed", cwd });
+			return sendJson(res, 200, result);
+		}).catch((error) => {
+			if (!res.headersSent) sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) });
+		});
 		return;
 	}
 	if (url.pathname === "/transcript" && req.method === "GET") {
@@ -1108,10 +1156,11 @@ const server = createServer((req, res) => {
 		req.on("data", (c) => (raw += c));
 		req.on("end", async () => {
 			try {
-				const cwd = JSON.parse(raw || "{}").cwd as string;
-				if (!cwd || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
+				const requestedCwd = JSON.parse(raw || "{}").cwd as string;
+				if (!requestedCwd || !existsSync(requestedCwd) || !statSync(requestedCwd).isDirectory()) {
 					return void res.writeHead(400).end("bad cwd");
 				}
+				const cwd = assertProjectDir(requestedCwd);
 				touchProject(cwd);
 				if (DEMO) {
 					runLoopDemo();
@@ -1119,20 +1168,26 @@ const server = createServer((req, res) => {
 				}
 				activeLoop?.stop();
 				const { Loop } = await import("./loop.ts");
-				activeLoop = new Loop({
+				const loop = new Loop({
 					workdir: cwd,
 					provider: PROVIDER,
 					maxGoalsPerRun: Number(process.env.MAX_GOALS ?? 3),
 					perGoalTimeoutMs: Number(process.env.GOAL_TIMEOUT_MS ?? 0),
 				});
-				activeLoop.on("event", (e: LoopEvent) => {
+				activeLoop = loop;
+				activeLoopCwd = cwd;
+				loop.on("event", (e: LoopEvent) => {
 					broadcast(e);
 					// loop 每完成一件活就落了历史 → 侧栏/项目页立刻刷
 					if (e.kind === "loop" && (e.sub === "goal-done" || e.sub === "round-done")) {
 						broadcast({ kind: "history-changed", cwd });
 					}
 				});
-				activeLoop.runOnce().catch((err) => broadcast({ kind: "log", level: "warn", text: `loop 出错: ${String(err)}` }));
+				loop.runOnce()
+					.catch((err) => broadcast({ kind: "log", level: "warn", text: `loop 出错: ${String(err)}` }))
+					.finally(() => {
+						if (activeLoop === loop) activeLoopCwd = "";
+					});
 				res.writeHead(200).end("ok");
 			} catch (err) {
 				res.writeHead(400).end(String(err));
@@ -1142,6 +1197,7 @@ const server = createServer((req, res) => {
 	}
 	if (url.pathname === "/loop/stop" && req.method === "POST") {
 		activeLoop?.stop();
+		activeLoopCwd = "";
 		res.writeHead(200).end("ok");
 		return;
 	}

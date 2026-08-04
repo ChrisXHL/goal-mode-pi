@@ -117,11 +117,12 @@
   .pname:hover { background: var(--raised); }
   .pname.sel { background: var(--raised); border-color: var(--line); }
   .pn-label { flex: 1; min-width: 0; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .pn-new, .pn-remove { flex: none; width: 22px; height: 22px; display: grid; place-items: center; background: transparent; border: 0; border-radius: 5px; padding: 0; opacity: 0; }
-  .pn-new { color: var(--t3); cursor: pointer; }
-  .pname:hover .pn-new, .pname:hover .pn-remove, .pname:focus-within .pn-new, .pname:focus-within .pn-remove { opacity: 1; }
-  .pn-new:hover, .pn-new:focus-visible { color: var(--t1); background: var(--input); outline: none; }
-  .pn-new svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+  .pn-new, .pn-clear, .pn-remove { flex: none; width: 22px; height: 22px; display: grid; place-items: center; background: transparent; border: 0; border-radius: 5px; padding: 0; opacity: 0; }
+  .pn-new, .pn-clear { color: var(--t3); cursor: pointer; }
+  .pname:hover .pn-new, .pname:hover .pn-clear, .pname:hover .pn-remove,
+  .pname:focus-within .pn-new, .pname:focus-within .pn-clear, .pname:focus-within .pn-remove { opacity: 1; }
+  .pn-new:hover, .pn-new:focus-visible, .pn-clear:hover, .pn-clear:focus-visible { color: var(--t1); background: var(--input); outline: none; }
+  .pn-new svg, .pn-clear svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
   .pn-remove { flex: none; color: var(--t4); font-size: 15px; line-height: 1; cursor: pointer; opacity: 0; padding: 0 2px; }
   .pn-remove:hover { color: var(--t1); }
   .hrow { display: flex; align-items: baseline; gap: 8px; padding: 5px 10px 5px 20px; border-radius: var(--r1); cursor: pointer; }
@@ -162,8 +163,11 @@
   #btnLive:hover { color: var(--t1); border-color: var(--t3); background: var(--raised); }
   #btnLive:active { transform: translateY(1px); }
   .ph .hint { color: var(--t4); font-size: 11.5px; margin: -24px 0 30px; }
-  .hist-h { color: var(--t3); font-size: 11px; font-weight: 600; letter-spacing: .5px; margin-bottom: 10px; display: flex; justify-content: space-between; }
+  .hist-h { color: var(--t3); font-size: 11px; font-weight: 600; letter-spacing: .5px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }
   .hist-h .pend { color: var(--t4); font-weight: 400; }
+  .hist-actions { display: flex; align-items: center; gap: 10px; }
+  .clear-history { color: var(--t4); background: transparent; border: 0; border-radius: var(--r1); padding: 4px 7px; font-size: 11px; }
+  .clear-history:hover, .clear-history:focus-visible { color: var(--t1); background: var(--raised); outline: none; }
   .hist { display: flex; flex-direction: column; gap: 6px; }
   .h-item { display: flex; align-items: baseline; gap: 10px; background: var(--panel); border: 1px solid var(--line-soft); border-radius: var(--r1); padding: 11px 14px;
             transition: transform var(--motion) var(--ease), box-shadow var(--motion) var(--ease); }
@@ -406,14 +410,14 @@
               </div>
               <div class="batch-concurrency">
                 <div class="batch-concurrency-copy"><label for="queueConcurrency">本队列并发上限</label><small>本队列最多同时运行所选数量；其中一条明确收口后再派发下一条</small></div>
-                <div class="batch-concurrency-control"><input type="range" id="queueConcurrency" min="1" max="4" step="1" value="2" /><output id="queueConcurrencyValue" for="queueConcurrency">2</output></div>
+                <div class="batch-concurrency-control"><input type="range" id="queueConcurrency" min="1" max="10" step="1" value="2" /><output id="queueConcurrencyValue" for="queueConcurrency">2</output></div>
               </div>
               <div class="batch-error" id="queueCreateError"></div>
               <div class="batch-actions"><button class="batch-btn" id="queueCreateCancel">取消</button><button class="batch-btn" id="queueCreateSubmit">创建并开始</button></div>
             </div>
             <div class="batch-list" id="projectQueues"></div>
           </section>
-          <div class="hist-h"><span>干过的活</span><span class="pend" id="pendCount"></span></div>
+          <div class="hist-h"><span>干过的活</span><span class="hist-actions"><span class="pend" id="pendCount"></span><button class="clear-history" id="clearHistoryBtn" type="button">清空历史</button></span></div>
           <div class="hist" id="histList"></div>
         </div>
       </div>

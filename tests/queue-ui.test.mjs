@@ -25,6 +25,7 @@ for (const removed of ["queueTitle", "queueItems", "queueGoal", "queueReview", "
   assert.doesNotMatch(html, new RegExp(`id="${removed}"`), `旧执行型队列控件仍在：${removed}`);
 }
 assert.match(html, /id="queueConcurrency"[^>]*value="2"/, "新建队列的默认并行会话数必须是 2");
+assert.match(html, /id="queueConcurrency"[^>]*min="1"[^>]*max="10"/, "新建队列必须允许选择 1-10 个并行会话");
 assert.match(renderer, /queueConcurrency"\)\.value = "2"/, "重置新建表单后默认并行会话数必须恢复为 2");
 assert.match(html, /每一行会创建一个普通会话/);
 assert.match(html, /本队列并发上限/);

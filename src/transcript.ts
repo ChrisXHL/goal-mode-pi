@@ -94,6 +94,16 @@ export function transcriptCacheStats(): { sessions: number; bytes: number } {
 	return { sessions: cache.size, bytes: cacheBytes };
 }
 
+export function clearTranscriptCacheForProject(cwd: string): void {
+	const prefix = `${cwd}\0`;
+	for (const key of [...cache.keys()]) {
+		if (key.startsWith(prefix)) deleteCachedTranscript(key);
+	}
+	for (const key of [...cacheFlights.keys()]) {
+		if (key.startsWith(prefix)) cacheFlights.delete(key);
+	}
+}
+
 /** 跨该 session 的所有 JSONL 建完整可见消息索引；分页只限制渲染量，不再丢历史。 */
 export async function readTranscriptPage(cwd: string, id: string, before?: number, limit = 100): Promise<TranscriptPage | null> {
 	const files = sessionFiles(cwd, id);

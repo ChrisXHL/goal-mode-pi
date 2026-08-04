@@ -156,7 +156,7 @@ assert.equal(resolveQueueSessionSlot({}), undefined);
 {
   const work = mkdtempSync(join(tmpdir(), "gm-queue-runtime-concurrency-"));
   try {
-    QueueStore.create(work, messages(4), { queueId: "runtime-concurrency", dispatchConcurrency: 2 });
+    QueueStore.create(work, messages(12), { queueId: "runtime-concurrency", dispatchConcurrency: 10 });
     const occupiedSessions = new Set();
     const calls = [];
     let maxOccupied = 0;
@@ -176,20 +176,20 @@ assert.equal(resolveQueueSessionSlot({}), undefined);
       },
     });
     await coordinator.start();
-    await waitFor(() => calls.length, 2);
+    await waitFor(() => calls.length, 10);
     await delay(40);
-    assert.equal(calls.length, 2, "本队列前两个任务未结束时，不能派发第 3/4 条");
+    assert.equal(calls.length, 10, "本队列前 10 个任务未结束时，不能派发第 11/12 条");
     assert.equal(coordinator.getSnapshot().items.filter((item) => item.status === "pending").length, 2);
 
     occupiedSessions.delete("session-1");
-    await waitFor(() => calls.length, 3);
+    await waitFor(() => calls.length, 11);
     await delay(30);
-    assert.equal(calls.length, 3, "本队列只结束一个任务时只能补一个名额");
+    assert.equal(calls.length, 11, "本队列只结束一个任务时只能补一个名额");
     assert.equal(coordinator.getSnapshot().items.filter((item) => item.status === "pending").length, 1);
 
     occupiedSessions.delete("session-2");
-    await waitFor(() => calls.length, 4);
-    assert.equal(maxOccupied, 2, "本队列实际未完成任务数不能超过配置并发");
+    await waitFor(() => calls.length, 12);
+    assert.equal(maxOccupied, 10, "本队列实际未完成任务数不能超过配置并发 10");
     assert.equal((await coordinator.waitForSettled()).state, "dispatched");
     await coordinator.dispose();
   } finally {

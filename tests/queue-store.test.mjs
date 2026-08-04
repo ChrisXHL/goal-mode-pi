@@ -11,13 +11,13 @@ try {
     sourceKey: `row-${index + 1}`,
     message: `只处理第 ${index + 1} 条记录`,
   }));
-  const store = QueueStore.create(`${work}/.`, inputs, { queueId: "queue-a", dispatchConcurrency: 4 });
+  const store = QueueStore.create(`${work}/.`, inputs, { queueId: "queue-a", dispatchConcurrency: 10 });
   let snapshot = store.getSnapshot();
   assert.equal(snapshot.schemaVersion, 2);
   assert.equal(snapshot.cwd, realpathSync(work), "等价 cwd 必须归一到同一队列根目录");
   assert.equal(snapshot.items.length, 500);
   assert.equal(snapshot.state, "ready");
-  assert.equal(snapshot.dispatchConcurrency, 4);
+  assert.equal(snapshot.dispatchConcurrency, 10);
   assert.equal(store.readItemMessage("item-000001"), "只处理第 1 条记录");
   assert.deepEqual(listQueueIds(work), ["queue-a"]);
 
@@ -128,7 +128,8 @@ try {
     { sourceKey: "dup", message: "消息 B" },
   ], { queueId: "invalid" }), /sourceKey 重复/);
   assert.equal(existsSync(join(work, ".goal-mode-pi", "queues", "invalid")), false);
-  assert.throws(() => QueueStore.create(work, [{ sourceKey: "x", message: "x" }], { queueId: "bad-concurrency", dispatchConcurrency: 1.5 }), /1-4 的整数/);
+  assert.throws(() => QueueStore.create(work, [{ sourceKey: "x", message: "x" }], { queueId: "bad-concurrency", dispatchConcurrency: 1.5 }), /1-10 的整数/);
+  assert.throws(() => QueueStore.create(work, [{ sourceKey: "x", message: "x" }], { queueId: "too-much-concurrency", dispatchConcurrency: 11 }), /1-10 的整数/);
 
   // 删除采用原子归档：活动列表与新队列完全隔离，但本地仍有可恢复副本。
   const removable = QueueStore.create(work, [{ sourceKey: "remove", message: "remove me" }], { queueId: "removable" });

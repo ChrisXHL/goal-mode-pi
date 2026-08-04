@@ -59,6 +59,14 @@ export class InterruptedRunHandoff {
 		return this.live(this.bySession.get(this.sessionKey(cwd, sessionId)));
 	}
 
+	hasLiveProject(cwd: string): boolean {
+		for (const record of [...this.bySession.values()]) {
+			const live = this.live(record);
+			if (live?.cwd === cwd) return true;
+		}
+		return false;
+	}
+
 	/** 当前 owner 已成功建起同 session 后，同时消费 token/session 两侧的旧状态。 */
 	consumeIdentity(runToken: string, cwd: string, sessionId: string): void {
 		const records = new Set<InterruptedRunState>();

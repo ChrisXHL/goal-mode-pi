@@ -28,6 +28,7 @@ import {
 	type QueueStats,
 } from "./queue-types.ts";
 import { canonicalProjectCwd } from "./project-path.ts";
+import { assertQueueDispatchConcurrency } from "./queue-limits.ts";
 
 export { canonicalProjectCwd as canonicalQueueCwd } from "./project-path.ts";
 
@@ -343,9 +344,7 @@ function queueIdNow(): string {
 }
 
 function dispatchConcurrency(value: number | undefined): number {
-	const requested = value ?? 1;
-	if (!Number.isInteger(requested) || requested < 1 || requested > 4) throw new Error("同时创建会话数必须是 1-4 的整数");
-	return requested;
+	return assertQueueDispatchConcurrency(value ?? 1);
 }
 
 export function queueStats(snapshot: QueueSnapshot): QueueStats {

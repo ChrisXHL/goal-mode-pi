@@ -179,7 +179,7 @@ try {
       fileName: "robots.csv",
       fileBase64: Buffer.from("id,name\nr1,Robot A\nr2,Robot B\n").toString("base64"),
       prompt: "使用 @api-lookup 逐项核对 {{表格队列}}",
-      dispatchConcurrency: 2,
+      dispatchConcurrency: 9,
       startImmediately: false,
     }),
   });
@@ -187,6 +187,7 @@ try {
   const importedBody = await importedResponse.json();
   assert.equal(importedBody.imported.count, 2);
   assert.equal(importedBody.snapshot.state, "ready");
+  assert.equal(importedBody.snapshot.dispatchConcurrency, 9);
   const importedStore = new QueueStore(work, importedBody.snapshot.id);
   const importedItems = importedStore.getSnapshot().items;
   assert.match(importedStore.readItemMessage(importedItems[0].id), /Robot A/);
@@ -196,12 +197,12 @@ try {
 
   const editedQueueResponse = await fetch(`${base}/queues/${importedBody.snapshot.id}?cwd=${encodeURIComponent(work)}`, {
     method: "PATCH", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ title: "机器人核对（已编辑）", dispatchConcurrency: 3, appendPrompt: "公共补充：写明证据等级。" }),
+    body: JSON.stringify({ title: "机器人核对（已编辑）", dispatchConcurrency: 10, appendPrompt: "公共补充：写明证据等级。" }),
   });
   assert.equal(editedQueueResponse.status, 200);
   const editedQueueBody = await editedQueueResponse.json();
   assert.equal(editedQueueBody.snapshot.title, "机器人核对（已编辑）");
-  assert.equal(editedQueueBody.snapshot.dispatchConcurrency, 3);
+  assert.equal(editedQueueBody.snapshot.dispatchConcurrency, 10);
   assert.equal(editedQueueBody.appendedTo, 2);
   const afterBulkEdit = new QueueStore(work, importedBody.snapshot.id);
   assert.match(afterBulkEdit.readItemMessage(importedItems[0].id), /公共补充：写明证据等级。$/);
@@ -272,6 +273,14 @@ try {
   assert.equal(firstPage.snapshot.items.length, 200);
   assert.equal(secondPage.snapshot.items.length, 50);
   assert.equal(secondPage.page.filteredTotal, 250);
+
+  const invalidConcurrencyPatch = await fetch(`${base}/queues/${id}?cwd=${encodeURIComponent(work)}`, {
+    method: "PATCH", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ dispatchConcurrency: 11 }),
+  });
+  assert.equal(invalidConcurrencyPatch.status, 400, "已有队列不能把并发上限改到 10 以上");
+  assert.match((await invalidConcurrencyPatch.json()).error, /1-10 的整数/);
+  assert.equal(new QueueStore(work, id).getSnapshot().dispatchConcurrency, 3);
 
   const invalidPage = await fetch(`${base}/queues/${id}?cwd=${encodeURIComponent(work)}&offset=-1&limit=201`);
   assert.equal(invalidPage.status, 400);
