@@ -20,6 +20,7 @@ Requirements:
 git clone https://github.com/ChrisXHL/goal-mode-pi.git
 cd goal-mode-pi
 npm ci --ignore-scripts
+npm rebuild node-pty
 npm run typecheck
 npm test
 ```

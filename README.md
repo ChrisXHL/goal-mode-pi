@@ -60,6 +60,7 @@ The supervisor does not replace the executor and does not treat model output as 
 git clone https://github.com/ChrisXHL/goal-mode-pi.git
 cd goal-mode-pi
 npm ci --ignore-scripts
+npm rebuild node-pty
 npm run typecheck
 npm test
 ```
@@ -120,6 +121,7 @@ Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.m
 
 ```bash
 npm ci --ignore-scripts
+npm rebuild node-pty
 npm run typecheck
 npm test
 ```
