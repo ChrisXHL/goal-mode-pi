@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a focused improvement to a real maintainer or agent workflow
+title: "[Feature]: "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What concrete workflow is difficult or unreliable today?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired outcome
+      description: Describe the smallest observable outcome that would solve the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence or example
+      description: Add a safe, non-sensitive example or describe how success could be verified.
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Security and compatibility considerations
+      description: Note any effect on commands, paths, sessions, providers, operating systems, or existing workflows.
